@@ -32,8 +32,11 @@ pub enum Action {
     NewTag,
     Reveal,
     Shortcuts,
+    /// Only the macOS menu bar sends these two.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Website,
     /// The Dock icon was clicked while the app runs.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Reopen,
 }
 
