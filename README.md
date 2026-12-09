@@ -1,0 +1,238 @@
+# MiniGit
+
+A small native **Git client**, built in Rust with
+[egui](https://github.com/emilk/egui). It covers the everyday work: status,
+staging, commits, branches, merges, tags, push and pull, with a built-in diff
+view.
+
+**[Download for macOS](https://github.com/signalwerk/miniGit/releases/latest/download/MiniGit-macos-universal.zip)**
+· [Homepage](https://minigit.signalwerk.ch/)
+
+> MiniGit was created with the assistance of LLM agents.
+
+## Features
+
+- **Status and commits**
+  - Unstaged, staged and conflicted files in separate lists. Stage or unstage one file
+    (hover button or double-click) or all at once; discard changes after a confirmation.
+  - Commit with a message, or **Stage All & Commit** when nothing is staged.
+    **Amend last commit** rewrites the previous one.
+- **Diff view**
+  - Unified or side-by-side, with tree-sitter syntax colours and word-level emphasis.
+  - Fold unchanged lines, ignore whitespace, step through changes with `n` / `p`.
+- **History**: commits of the current branch or all branches, with branch and tag
+  labels, a filter (message, author, hash) and the changes of each commit.
+- **Branches**: create (from any commit), switch, rename, delete, check out remote
+  branches, merge (optionally with a merge commit). The toolbar shows how far the
+  current branch is ahead of or behind its upstream.
+- **Tags**: lightweight or annotated, on any commit; push one tag or all, delete
+  locally and on the remote.
+- **Remotes**: clone, fetch, pull (merge, rebase or fast-forward only), push (with
+  tags, or force-with-lease), add and remove remotes. Network operations show
+  progress and can be cancelled.
+- **Conflicts**: a banner shows the merge, rebase, cherry-pick or revert in
+  progress. For each conflicted file you can compare both sides, use ours or
+  theirs, open your merge tool, or mark it resolved; then commit or abort.
+- **External tools**: choose a diff tool and a merge tool in Preferences (see
+  [External diff and merge tools](#external-diff-and-merge-tools)).
+- **Clear errors**: when Git refuses, MiniGit shows Git's message with a short
+  hint on what to do next. **Log** (`Mod+L`) lists every Git command it ran
+  and its output.
+- **Self-updating macOS app** from GitHub Releases.
+
+## Requirements
+
+MiniGit runs the `git` command that is already installed. On macOS, install the
+Xcode command-line tools (`xcode-select --install`) or Git from Homebrew. If
+Git lives elsewhere, set its path in **Preferences → Git executable**.
+
+## Install
+
+### macOS
+
+1. Download [MiniGit-macos-universal.zip](https://github.com/signalwerk/miniGit/releases/latest/download/MiniGit-macos-universal.zip) from [GitHub Releases](https://github.com/signalwerk/miniGit/releases/latest) (Apple Silicon and Intel, macOS 11+).
+2. Unzip it and move the app to `/Applications/MiniGit.app`.
+3. The app is not notarized, so open it the first time with right-click → **Open**.
+
+On startup MiniGit checks for new releases. When one is available, an
+**Update** button appears in the toolbar: it downloads the release, checks its
+SHA-256, replaces the app and restarts it. Automatic checks can be turned off
+in **Preferences**.
+
+### Linux
+
+1. Download [MiniGit-linux-x86_64.tar.gz](https://github.com/signalwerk/miniGit/releases/latest/download/MiniGit-linux-x86_64.tar.gz) from [GitHub Releases](https://github.com/signalwerk/miniGit/releases/latest).
+2. Unpack it and put `MiniGit/minigit` on your `PATH`, for example:
+
+   ```sh
+   tar xzf MiniGit-linux-x86_64.tar.gz
+   install -Dm755 MiniGit/minigit ~/.local/bin/minigit
+   install -Dm644 MiniGit/minigit.png ~/.local/share/icons/hicolor/256x256/apps/minigit.png
+   install -Dm644 MiniGit/minigit.desktop ~/.local/share/applications/minigit.desktop
+   ```
+
+The window needs `libxkbcommon-x11-0` (X11) and a Vulkan or EGL driver, such as
+Mesa (`mesa-vulkan-drivers`). The Linux build does not update itself; download new
+releases from GitHub. From a source checkout, `scripts/package-linux.sh --install`
+builds the same archive and installs it into `~/.local`.
+
+### Other platforms
+
+Windows is not supported: sign-in prompts use a Unix socket between Git and the
+app. Porting help is welcome; see [Contributing](#contributing).
+
+## Open a repository
+
+- **Open…** (`Mod+O`) a folder inside a working tree, **Clone…** (`Mod+Shift+O`) a
+  URL, or create a **New** repository (`Mod+Shift+N`). Recent repositories are listed
+  on the start screen, and the last one reopens on launch.
+- Drop a folder on the window or, on macOS, on the app icon.
+- From a terminal: `minigit path/to/repo`. On macOS the executable is
+  `/Applications/MiniGit.app/Contents/MacOS/minigit`.
+
+## Private repositories
+
+MiniGit uses your Git setup, so whatever works in a terminal works here:
+
+- **HTTPS**: credential helpers (macOS Keychain, Git Credential Manager,
+  `store`, …) answer first. If none does, MiniGit asks for the username and
+  password in the window. For GitHub, GitLab and similar hosts, use a personal
+  access token as the password.
+- **SSH**: your keys, `~/.ssh/config` and `ssh-agent` are used. A passphrase
+  or host-key confirmation is asked in the window.
+
+When it asks, MiniGit can remember an answer until it quits. It is kept in memory
+only, never written to disk, and forgotten when a sign-in fails. To store
+credentials permanently, configure a credential helper, for example
+`git config --global credential.helper osxkeychain` on macOS.
+
+How it works: for network commands MiniGit sets `GIT_ASKPASS` and `SSH_ASKPASS`
+to its own executable. Git starts that helper when it needs a secret. The helper
+forwards the prompt over a private Unix socket (in a folder only you can read)
+to the open window and returns your answer. `GIT_TERMINAL_PROMPT=0` makes sure
+Git never waits for a terminal.
+
+## External diff and merge tools
+
+In **Preferences**, choose a tool for **External Diff** (any file, staged or
+not, and files in history) and **Open in Merge Tool** (conflicted files):
+
+| Preset | Diff | Merge |
+| --- | --- | --- |
+| Git config | `git difftool` | `git mergetool` |
+| MiniDiff | ✓ | ✓ |
+| FileMerge (`opendiff`) | ✓ | ✓ |
+| Kaleidoscope (`ksdiff`) | ✓ | ✓ |
+| Visual Studio Code (`code`) | ✓ | ✓ |
+| Meld | ✓ | ✓ |
+| Beyond Compare (`bcomp`) | ✓ | ✓ |
+| KDiff3 | ✓ | ✓ |
+| Custom | your command | your command |
+
+**Git config** uses the `diff.tool` / `merge.tool` settings you already have.
+Custom commands run through `/bin/sh` with Git's variables, quoted:
+
+```sh
+mytool "$LOCAL" "$REMOTE"                       # diff
+mytool "$LOCAL" "$REMOTE" "$BASE" -o "$MERGED"  # merge
+```
+
+`$LOCAL` is the old version and `$REMOTE` the new one (for a conflict, ours and
+theirs). `$BASE` is the common ancestor and `$MERGED` the file in your working
+tree. A conflict counts as resolved when the tool exits with 0 and the file
+has no conflict markers left; MiniGit then stages it. On first launch MiniGit
+selects MiniDiff if it is installed.
+
+## Keyboard
+
+`Mod` means Command (`⌘`) on macOS and Ctrl on other platforms.
+
+| Action | Keys |
+| --- | --- |
+| Open / clone / new repository | `Mod+O` / `Mod+Shift+O` / `Mod+Shift+N` |
+| Close repository | `Mod+W` |
+| Changes / history | `Mod+1` / `Mod+2` |
+| Fetch / pull / push | `Mod+Shift+F` / `Mod+Shift+L` / `Mod+Shift+P` |
+| New branch / merge / new tag | `Mod+Shift+B` / `Mod+Shift+M` / `Mod+Shift+T` |
+| Commit | `Mod+Enter` |
+| Refresh / show log | `Mod+R` / `Mod+L` |
+| Show in file manager | `Mod+Shift+R` |
+| Preferences | `Mod+,` |
+| Diff: next / previous change | `n` `p` (or `j` `k`) |
+| Diff: unified ⇄ side by side / collapse / whitespace | `u` / `c` / `w` |
+| Diff: font size | `+` `−` |
+
+Double-click a file to stage or unstage it, and a branch to check it out.
+Right-click files, branches, tags, remotes and commits for more actions.
+
+## Scope
+
+MiniGit is for everyday Git work, not every Git feature. Interactive rebase,
+stashes, submodules, partial (hunk) staging and blame are not included for now.
+
+## Contributing
+
+**Code contributions (pull requests) are not accepted.** Prompt
+contributions are welcome instead:
+
+1. [Open an issue](https://github.com/signalwerk/miniGit/issues) and describe
+   the change as a prompt for an LLM coding agent: what should change, why,
+   and how to verify it.
+2. If the maintainer accepts it, they run the prompt and commit the result.
+
+## Development
+
+```sh
+scripts/demo-repo.sh /tmp/demo              # demo repository with history and changes
+cargo run -- /tmp/demo/trail-notes
+cargo test                                  # includes a real git workflow and askpass tests
+cargo clippy --all-targets
+```
+
+| Path | What |
+| --- | --- |
+| `src/git/` | Runs `git` (`mod.rs`), parses its output (`parse.rs`), repository operations (`repo.rs`) |
+| `src/askpass.rs` | Sign-in prompts: askpass helper mode and the socket server |
+| `src/worker.rs` | Serial queue for Git operations, background loads |
+| `src/tools.rs` | External diff and merge tools |
+| `src/diff.rs`, `src/highlight.rs` | Line and word diff, tree-sitter highlighting |
+| `src/app.rs` | App state, intents, toolbar, dialogs and status bar |
+| `src/ui/` | Views: welcome, sidebar, changes, history, diff, dialogs |
+| `src/update.rs` | Self-updater (manifest on GitHub Pages, assets on GitHub Releases) |
+| `src/platform/` | macOS menus and "open document" Apple Events |
+| `site/` | Landing page deployed to [minigit.signalwerk.ch](https://minigit.signalwerk.ch) |
+
+App bundles and archives:
+
+```sh
+scripts/bundle-macos.sh [universal] [--install]   # → target/release/bundle/MiniGit.app
+scripts/package-linux.sh [--install]              # → target/release/MiniGit-linux-<arch>.tar.gz
+```
+
+**Icons:** `assets/icon.svg` is the source. `scripts/make-icons.sh` (macOS,
+`brew install resvg`) renders the PNGs, the `.icns` and the website icons; commit
+the results.
+
+**Screenshots:** `scripts/screenshots.py` (macOS) builds the app, creates demo
+repositories and captures `site/img/{changes,history,conflict}.png` at 2× with
+isolated settings and no global Git config. It needs Screen Recording permission
+for the terminal. On Linux, `scripts/capture-linux.sh` renders a view headlessly
+with Xvfb.
+
+### Releases
+
+```sh
+scripts/release.sh patch        # or minor / major / 1.2.3
+```
+
+The script bumps the version, runs the tests, refreshes the screenshots, then
+commits, tags `vX.Y.Z` and pushes after a confirmation. The tag triggers
+[`.github/workflows/release.yml`](.github/workflows/release.yml), which builds
+the universal macOS app and the Linux archive, attaches them to a GitHub Release,
+and deploys `site/` with `update.json` to GitHub Pages. The app reads
+`https://minigit.signalwerk.ch/update.json`; release assets must be public for
+updates to work.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MiniGit — a small Git client</title>
+  <meta name="description" content="Commit, branch, merge, tag, push and pull. MiniGit is a small native Git client with a built-in diff view." />
+  <link rel="icon" href="img/icon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.signalwerk.ch" crossorigin />
+  <link rel="stylesheet" href="https://fonts.signalwerk.ch/css/latest/family=IBM+Plex+Mono:ital,wght@0,400..700;1,400..700.css" />
+  <link rel="stylesheet" href="https://fonts.signalwerk.ch/css/latest/family=Work+Sans:ital,wght@0,100..900;1,100..900.css" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="release.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <a class="brand" href="#" aria-label="MiniGit home">
+        <img src="img/icon.svg" alt="" width="28" height="28" />
+        <span>MiniGit</span>
+      </a>
+      <nav aria-label="Main">
+        <a href="#install">Download</a>
+        <a href="https://github.com/signalwerk/miniGit" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="wrap hero" aria-labelledby="hero-title">
+      <img class="hero-mark" src="img/icon.svg" alt="" width="64" height="64" />
+      <h1 id="hero-title">MiniGit</h1>
+      <p class="subtitle">A small Git client.</p>
+      <p class="intro">Commit, branch, merge, tag, push and pull. Every change is shown before you commit it, and when Git refuses, you see why.</p>
+      <div class="actions">
+        <a class="button primary" id="download" href="https://github.com/signalwerk/miniGit/releases/latest/download/MiniGit-macos-universal.zip" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 3v10m-4-4 4 4 4-4M4 15v2h12v-2" /></svg>
+          Download for macOS
+        </a>
+        <a class="button secondary" id="download-linux" href="https://github.com/signalwerk/miniGit/releases/latest/download/MiniGit-linux-x86_64.tar.gz" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 3v10m-4-4 4 4 4-4M4 15v2h12v-2" /></svg>
+          Download for Linux
+        </a>
+        <a class="button secondary" href="https://github.com/signalwerk/miniGit" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
+      </div>
+      <p class="meta"><span id="version">Latest release</span> · macOS 11+, Apple Silicon &amp; Intel · Linux&nbsp;x86_64 · needs Git</p>
+    </section>
+
+    <figure class="wide main-shot" aria-labelledby="changes-title">
+      <h2 class="screenshot-title" id="changes-title">Review, then commit</h2>
+      <img src="img/changes.png" alt="MiniGit showing staged and unstaged files, with the selected file's changed lines and words highlighted." width="2240" height="1456" fetchpriority="high" />
+      <figcaption>Stage what belongs together. See every changed word before it goes in.</figcaption>
+    </figure>
+
+    <section class="wrap features" aria-labelledby="features-title">
+      <h2 id="features-title">The everyday Git work, in one window.</h2>
+      <ul class="feature-list">
+        <li>
+          <h3>Commit what you mean</h3>
+          <p>Stage files one by one or all at once, read the diff, write a message and commit. Amend the last commit if you missed something.</p>
+        </li>
+        <li>
+          <h3>Branch and merge</h3>
+          <p>Create, switch, rename and delete branches. Merge one into another and tag releases, with names checked as you type.</p>
+        </li>
+        <li>
+          <h3>Push and pull</h3>
+          <p>Fetch, pull and push with progress you can cancel. The toolbar shows how far ahead or behind your branch is.</p>
+        </li>
+        <li>
+          <h3>Private repositories</h3>
+          <p>MiniGit uses your Git setup: credential helpers, SSH keys and config. When a password or token is needed, it asks in the window.</p>
+        </li>
+        <li>
+          <h3>Resolve conflicts</h3>
+          <p>Compare both sides, keep ours or theirs, or open your merge tool. Abort a merge at any time and start again.</p>
+        </li>
+        <li>
+          <h3>Your diff and merge tools</h3>
+          <p>Choose MiniDiff, FileMerge, VS Code, Meld, Beyond Compare, Kaleidoscope, KDiff3 or your own command in Preferences.</p>
+        </li>
+      </ul>
+    </section>
+
+    <div class="wide detail-shots">
+      <figure aria-labelledby="history-title">
+        <h2 class="screenshot-title" id="history-title">Browse history</h2>
+        <img src="img/history.png" alt="The commit history with branch and tag labels, and the changes of the selected commit." width="2240" height="1456" loading="lazy" />
+        <figcaption>Every commit, its branches and tags, and what it changed.</figcaption>
+      </figure>
+      <figure aria-labelledby="conflict-title">
+        <h2 class="screenshot-title" id="conflict-title">Finish a merge</h2>
+        <img src="img/conflict.png" alt="A merge in progress with one conflicted file, showing both sides and options to use ours, use theirs or open a merge tool." width="2240" height="1456" loading="lazy" />
+        <figcaption>One conflict, both sides, and a clear way to finish.</figcaption>
+      </figure>
+    </div>
+
+    <section class="wrap install" id="install" aria-labelledby="install-title">
+      <div class="install-panel">
+        <div>
+          <h2 id="install-title">Get MiniGit.</h2>
+          <p>Download the latest release from GitHub. See the <a href="https://github.com/signalwerk/miniGit#install" target="_blank" rel="noopener noreferrer">README for installation instructions</a>. MiniGit runs the Git that is already installed on your computer.</p>
+          <p class="install-note">Free to use. MIT licensed. The macOS app updates itself.</p>
+        </div>
+        <a class="button primary" href="https://github.com/signalwerk/miniGit/releases/latest" target="_blank" rel="noopener noreferrer">Get the latest release</a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <p>MiniGit</p>
+      <nav aria-label="Footer">
+        <a href="https://github.com/signalwerk/miniGit/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </nav>
+    </div>
+  </footer>
+
+</body>
+</html>

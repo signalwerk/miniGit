@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MiniGit
+Comment=A small Git client: commit, branch, merge, push and pull
+Exec=minigit %f
+Icon=minigit
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=minigit

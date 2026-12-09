@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+  <!-- card, tilted like the MiniDiff pages -->
+  <rect x="216.6" y="99.2" width="566.79" height="801.56" rx="85.02" fill="#5F6B7A" transform="rotate(28.99 500 500)"/>
+  <!-- two branches (red: ours, green: theirs) merge into one result -->
+  <path d="M385 350 V420 C385 520 500 520 500 610" fill="none" stroke="#DC3D43" stroke-width="52" stroke-linecap="round"/>
+  <path d="M615 350 V420 C615 520 500 520 500 610" fill="none" stroke="#3DBB7A" stroke-width="52" stroke-linecap="round"/>
+  <circle id="deleted-page" cx="385" cy="335" r="66" fill="#DC3D43"/>
+  <circle id="added-page" cx="615" cy="335" r="66" fill="#3DBB7A"/>
+  <circle cx="500" cy="660" r="76" fill="#FFFFFF"/>
+</svg>

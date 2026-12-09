@@ -1,0 +1,77 @@
+//! MiniGit – a small, native Git client built with egui.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod askpass;
+mod diff;
+mod git;
+mod highlight;
+mod platform;
+mod text;
+mod theme;
+mod tools;
+mod ui;
+mod update;
+mod worker;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+
+/// A small, native Git client.
+///
+/// Examples:
+///   minigit                 open the last repository (or the start screen)
+///   minigit path/to/repo    open a repository
+#[derive(Parser, Debug)]
+#[command(name = "minigit", version, verbatim_doc_comment)]
+struct Cli {
+    /// A folder inside the repository to open.
+    path: Option<PathBuf>,
+}
+
+fn main() {
+    // Started by git or ssh to ask for credentials: answer through the open
+    // MiniGit window and exit without starting the UI.
+    if let Some(socket) = std::env::var_os(askpass::SOCKET_ENV) {
+        let prompt = std::env::args().nth(1).unwrap_or_default();
+        std::process::exit(askpass::client_main(std::path::Path::new(&socket), &prompt));
+    }
+
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // macOS used to pass a `-psn_…` process serial number when launched from Finder.
+    let args = std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_"));
+    let cli = Cli::parse_from(args);
+    let open = cli.path.map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if let Some(p) = &open
+        && !p.exists()
+    {
+        eprintln!("minigit: {}: no such file or directory", p.display());
+        std::process::exit(2);
+    }
+
+    #[cfg(target_os = "macos")]
+    platform::macos::install_open_handler();
+
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("MiniGit")
+        .with_app_id("minigit")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        // Screenshot automation uses an isolated profile.
+        persistence_path: std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("MiniGit", options, Box::new(|cc| Ok(Box::new(app::MiniGitApp::new(cc, open))))) {
+        eprintln!("minigit: {e}");
+        std::process::exit(2);
+    }
+}

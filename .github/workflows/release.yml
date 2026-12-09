@@ -1,0 +1,156 @@
+# Builds and publishes a release when a version tag (vX.Y.Z) is pushed.
+# Create tags with scripts/release.sh, which also bumps Cargo.toml.
+#
+#   1. macOS universal MiniGit.app → GitHub Release asset (zip + sha256)
+#   2. Linux x86_64 build           → GitHub Release asset (tar.gz + sha256)
+#   3. Landing page (site/)          → GitHub Pages (https://minigit.signalwerk.ch)
+#   4. update.json on GitHub Pages   → read by the app's self-updater (macOS)
+#
+# Assets have fixed names so https://github.com/<repo>/releases/latest/download/
+# MiniGit-macos-universal.zip (or MiniGit-linux-x86_64.tar.gz) always points at the newest build.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  DOMAIN: minigit.signalwerk.ch
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Tag must match Cargo.toml
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          CARGO=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$TAG" != "$CARGO" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO"
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - name: Build universal app bundle
+        run: scripts/bundle-macos.sh universal
+      - name: Zip
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd target/release/bundle
+          ZIP="MiniGit-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent MiniGit.app "$ZIP"
+          shasum -a 256 "$ZIP" | cut -d' ' -f1 > "$ZIP.sha256"
+          mkdir -p "$GITHUB_WORKSPACE/out" && mv "$ZIP" "$ZIP.sha256" "$GITHUB_WORKSPACE/out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/
+
+  linux:
+    needs: version
+    # The oldest supported runner keeps the glibc requirement low.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+      - run: cargo test --release
+      - name: Build archive
+        run: |
+          scripts/package-linux.sh
+          mkdir -p out && mv target/release/MiniGit-linux-x86_64.tar.gz* out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/
+
+  publish:
+    needs: [version, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: linux
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MiniGit ${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            macos/*.zip
+            macos/*.sha256
+            linux/*.tar.gz
+            linux/*.sha256
+      - name: Update manifest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          ZIP="MiniGit-macos-universal.zip"
+          SHA=$(cat "macos/$ZIP.sha256")
+          TGZ="MiniGit-linux-x86_64.tar.gz"
+          LINUX_SHA=$(cat "linux/$TGZ.sha256")
+          cat > site/update.json <<EOF
+          {
+            "version": "$VERSION",
+            "notes_url": "https://github.com/$REPO/releases/tag/v$VERSION",
+            "macos": {
+              "url": "https://github.com/$REPO/releases/download/v$VERSION/$ZIP",
+              "sha256": "$SHA"
+            },
+            "linux": {
+              "url": "https://github.com/$REPO/releases/download/v$VERSION/$TGZ",
+              "sha256": "$LINUX_SHA"
+            }
+          }
+          EOF
+          cat site/update.json
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Custom domain
+        run: echo "$DOMAIN" > site/CNAME
+      - name: Upload landing page and update manifest
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
