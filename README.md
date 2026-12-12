@@ -13,9 +13,10 @@ view.
 ## Features
 
 - **Status and commits**
-  - Unstaged, staged and conflicted files in separate lists. Stage or unstage one file
-    (hover button or double-click) or all at once; discard changes after a confirmation.
-  - Commit with a message, or **Stage All & Commit** when nothing is staged.
+  - One file tree/list for all changes. Checkboxes stage or unstage files and folders;
+    two status columns show staged and working-tree changes. Discard changes after a confirmation.
+  - Commit with a required **Subject** and optional multiline **Description**, or
+    **Stage All & Commit** when nothing is staged.
     **Amend last commit** rewrites the previous one.
 - **Diff view**
   - Unified or side-by-side, with tree-sitter syntax colours and word-level emphasis.
@@ -85,8 +86,24 @@ app. Porting help is welcome; see [Contributing](#contributing).
 
 - **Open…** (`Mod+O`) a folder inside a working tree, **Clone…** (`Mod+Shift+O`) a
   URL, or create a **New** repository (`Mod+Shift+N`). Recent repositories are listed
-  on the start screen, and the last one reopens on launch.
-- Drop a folder on the window or, on macOS, on the app icon.
+  on the start screen. On launch, MiniGit restores the windows from your last session.
+- **New Window** (`Mod+N`) always opens the **Repositories** overview. Saved
+  repositories appear in the left sidebar. Double-click one to open it in that window.
+- **Tree view** and **Show unchanged** belong to each window. Changing either also
+  sets that option’s default for new windows, including after restarting MiniGit.
+- **Quit** saves all open windows, their sizes/layouts, selected views and unfinished
+  commit subjects/descriptions (including Amend). Launching again restores them.
+  Closing an individual window removes it from the session. Turn off **Restore open
+  windows on startup** in Preferences to start without restoring the session.
+- Use **+ Add Repository…** or drop a Git repository folder onto the overview to save
+  it at the top of the list. Repositories are saved in preferences and shared between windows.
+- Click a repository's **×** or choose **Remove Repository…** from its context menu.
+  The dialog offers **Remove from List** (keeps all files), **Move to Trash** (moves the
+  entire folder, including Git history and uncommitted changes, to the system Trash),
+  or **Cancel**. A failed Trash operation leaves the saved entry in place.
+- Opening, cloning, or creating a repository also saves it in the list. **Close
+  Repository** returns to the overview. In a repository window, dropping a folder
+  opens it directly; on macOS, folders can also be dropped on the app icon.
 - From a terminal: `minigit path/to/repo`. On macOS the executable is
   `/Applications/MiniGit.app/Contents/MacOS/minigit`.
 
@@ -111,6 +128,46 @@ to its own executable. Git starts that helper when it needs a secret. The helper
 forwards the prompt over a private Unix socket (in a folder only you can read)
 to the open window and returns your answer. `GIT_TERMINAL_PROMPT=0` makes sure
 Git never waits for a terminal.
+
+## Browse files
+
+Changes shows each file once, including files with both staged and unstaged edits.
+Check a file to stage it; uncheck a fully staged file to unstage it. A mixed checkbox
+means some changes are staged: click to stage the remaining changes, or right-click
+and choose **Unstage**. Folder checkboxes apply to their changed files. Conflicted
+files must be resolved before staging.
+
+Click a row to focus the list, then use **Up/Down** to select visible files and
+folders. **Left/Right** collapse or expand folders and move between parents and
+children. **Space** applies the selected row's staging checkbox action. Selection
+scrolls into view; these keys leave text fields and dialogs alone.
+
+The two status badges show **staged** and **working-tree** changes. Click a badge to
+inspect that version. For partially staged files, the diff toolbar also switches
+between **Staged** and **Unstaged**. The checkbox above the list stages or unstages all.
+
+In Changes, enable **Tree view** to group files into collapsible folders, or turn
+it off for the flat list. **Show unchanged** adds tracked files without local
+changes; select one to read its full contents. Ignored files stay hidden. Both
+choices are saved in preferences. The tree toggle is also available for a commit's
+changed files in History.
+
+## Browse history
+
+Branch and tag names containing `/` appear in collapsible sidebar folders, including
+remote branches. For example, `feature/api/login` appears under **feature → api → login**.
+Actions still use the full name.
+
+Click a local branch, remote branch, or tag in the sidebar to see its history without
+checking it out. The selected reference is highlighted. Double-click a branch to check
+it out, or use its context menu. **All branches** shows the combined history;
+`Mod+2` returns to History and `Mod+1` returns to Changes.
+
+## Merge branches
+
+Drag a local or remote branch in the sidebar onto the current branch (marked **●**).
+The target highlights when it accepts the drop. Dropping opens the merge dialog with
+that branch selected; choose **Merge** to proceed. Press Escape to cancel a drag.
 
 ## External diff and merge tools
 
@@ -149,6 +206,7 @@ selects MiniDiff if it is installed.
 
 | Action | Keys |
 | --- | --- |
+| New repository overview window | `Mod+N` |
 | Open / clone / new repository | `Mod+O` / `Mod+Shift+O` / `Mod+Shift+N` |
 | Close repository | `Mod+W` |
 | Changes / history | `Mod+1` / `Mod+2` |
@@ -158,6 +216,9 @@ selects MiniDiff if it is installed.
 | Refresh / show log | `Mod+R` / `Mod+L` |
 | Show in file manager | `Mod+Shift+R` |
 | Preferences | `Mod+,` |
+| Changes: previous / next row | `↑` / `↓` |
+| Changes tree: collapse / expand folder | `←` / `→` |
+| Changes: stage / unstage selected row | `Space` |
 | Diff: next / previous change | `n` `p` (or `j` `k`) |
 | Diff: unified ⇄ side by side / collapse / whitespace | `u` / `c` / `w` |
 | Diff: font size | `+` `−` |

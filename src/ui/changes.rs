@@ -1,36 +1,35 @@
-//! The Changes view: conflicts, unstaged and staged files, commit box and diff.
+//! The Changes view: one file tree/list with staging controls, commit box and diff.
 
 use egui::{Align, Layout, Margin, RichText, Ui, vec2};
 
-use super::{DiffSettings, file_row, hint};
+use super::files::{self, FileListSettings};
+use super::{DiffSettings, hint};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
 use crate::git::parse::{FileStatus, Kind};
 use crate::git::repo::{RepoState, Resolution};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Area {
-    Conflict,
-    Unstaged,
-    Staged,
-}
-
-pub fn ui(ui: &mut Ui, repo: &mut Repo, diff: &mut DiffSettings, tools: ToolAvailability, intents: &mut Vec<Intent>) {
+pub fn ui(
+    ui: &mut Ui,
+    repo: &mut Repo,
+    diff: &mut DiffSettings,
+    lists: &mut FileListSettings,
+    tools: ToolAvailability,
+    intents: &mut Vec<Intent>,
+) {
     let pal = crate::theme::palette(ui.ctx());
     let Some(snap) = repo.snap.clone() else { return };
 
-    egui::Panel::left("files")
-        .resizable(true)
-        .default_size(320.0)
-        .size_range(240.0..=640.0)
-        .frame(egui::Frame::new().fill(pal.bg))
-        .show(ui, |ui| {
+    egui::Panel::left("files").resizable(true).default_size(320.0).size_range(240.0..=640.0).frame(egui::Frame::new().fill(pal.bg)).show(
+        ui,
+        |ui| {
             egui::Panel::bottom("commit-box")
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(Margin::same(10)))
                 .show(ui, |ui| commit_box(ui, repo, &snap, intents));
             egui::CentralPanel::no_frame()
                 .frame(egui::Frame::new().inner_margin(Margin::symmetric(6, 6)))
-                .show(ui, |ui| file_lists(ui, repo, &snap.files, tools, intents));
-        });
+                .show(ui, |ui| file_lists(ui, repo, lists, tools, intents));
+        },
+    );
 
     egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(pal.bg)).show(ui, |ui| {
         if snap.state != RepoState::Normal {
@@ -43,8 +42,14 @@ pub fn ui(ui: &mut Ui, repo: &mut Repo, diff: &mut DiffSettings, tools: ToolAvai
                     ui.label(RichText::new("✔").size(34.0).color(pal.add_fg));
                     ui.label(RichText::new("No local changes").size(18.0).strong());
                     ui.add_space(4.0);
-                    let last = snap.log.first().map(|c| format!("Last commit: {} · {}", c.subject, c.relative));
-                    ui.label(RichText::new(last.unwrap_or_else(|| "Create files in this folder to get started.".into())).color(pal.text_dim));
+                    let last = snap
+                        .log
+                        .iter()
+                        .find(|c| snap.head.oid.as_deref() == Some(c.hash.as_str()))
+                        .map(|c| format!("Last commit: {} · {}", c.subject, c.relative));
+                    let fallback =
+                        if snap.head.unborn() { "Create files in this folder to get started." } else { "Working tree is clean." };
+                    ui.label(RichText::new(last.unwrap_or_else(|| fallback.into())).color(pal.text_dim));
                 } else {
                     ui.label(RichText::new("Select a file to see its changes").color(pal.text_dim));
                 }
@@ -99,6 +104,21 @@ fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, tools: T
     let (name, _) = super::split_path(sel.path());
     ui.label(RichText::new(name).strong()).on_hover_text(sel.path());
     ui.add_space(6.0);
+    if matches!(sel, Selection::Unchanged(_)) {
+        hint(ui, "Unchanged · Working tree");
+    }
+    if let Some(f) = &file
+        && f.staged()
+        && f.unstaged()
+    {
+        if ui.selectable_label(matches!(sel, Selection::Unstaged(_)), "Unstaged").clicked() {
+            intents.push(Intent::Select(Selection::Unstaged(f.path.clone())));
+        }
+        if ui.selectable_label(matches!(sel, Selection::Staged(_)), "Staged").clicked() {
+            intents.push(Intent::Select(Selection::Staged(f.path.clone())));
+        }
+        ui.separator();
+    }
     match (sel, file) {
         (Selection::Conflict(_), Some(f)) => {
             if ui
@@ -127,12 +147,12 @@ fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, tools: T
                 intents.push(Intent::Discard(f));
             }
         }
-        (Selection::Staged(path), Some(_)) if ui.button("Unstage").clicked() => {
-            intents.push(Intent::Unstage(vec![path.clone()]));
+        (Selection::Staged(_), Some(f)) if ui.button("Unstage").clicked() => {
+            intents.push(Intent::Unstage(unstage_paths(&[&f])));
         }
         _ => {}
     }
-    if !matches!(sel, Selection::Conflict(_))
+    if !matches!(sel, Selection::Conflict(_) | Selection::Unchanged(_))
         && ui
             .add_enabled(tools.diff, egui::Button::new("External Diff"))
             .on_hover_text("Open in the diff tool chosen in Preferences")
@@ -144,139 +164,463 @@ fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, tools: T
     ui.add_space(6.0);
 }
 
-fn header(ui: &mut Ui, title: &str, count: usize, action: Option<(&str, Intent)>, intents: &mut Vec<Intent>) {
-    let pal = crate::theme::palette(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.set_min_height(24.0);
-        ui.label(RichText::new(title).strong().size(12.5).color(pal.text_dim));
-        ui.label(RichText::new(count.to_string()).size(11.5).color(pal.text_dim));
-        if let Some((label, intent)) = action
-            && count > 0
-        {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button(label).clicked() {
-                    intents.push(intent);
-                }
-            });
-        }
-    });
+/// One entry per path, independent of which side has changes.
+fn visible_files(snap: &crate::git::repo::Snapshot, show_unchanged: bool) -> Vec<FileStatus> {
+    let mut files = snap.files.clone();
+    if show_unchanged {
+        files.extend(snap.unchanged.iter().map(|path| FileStatus { path: path.clone(), orig: None, x: '.', y: '.', kind: Kind::Tracked }));
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
-fn file_lists(ui: &mut Ui, repo: &Repo, files: &[FileStatus], tools: ToolAvailability, intents: &mut Vec<Intent>) {
-    let pal = crate::theme::palette(ui.ctx());
-    let conflicts: Vec<&FileStatus> = files.iter().filter(|f| f.kind == Kind::Conflict).collect();
-    let unstaged: Vec<&FileStatus> = files.iter().filter(|f| f.unstaged()).collect();
-    let staged: Vec<&FileStatus> = files.iter().filter(|f| f.staged()).collect();
+fn file_lists(ui: &mut Ui, repo: &Repo, lists: &mut FileListSettings, tools: ToolAvailability, intents: &mut Vec<Intent>) {
+    let snap = repo.snap.as_ref().unwrap();
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut lists.tree, "Tree view").on_hover_text("Group files into collapsible folders");
+        if ui.checkbox(&mut lists.show_unchanged, "Show unchanged").on_hover_text("Include unchanged tracked files").changed()
+            && !lists.show_unchanged
+            && matches!(repo.selection, Some(Selection::Unchanged(_)))
+        {
+            intents.push(Intent::Refresh);
+        }
+    });
+    let files = visible_files(snap, lists.show_unchanged);
+    let group: Vec<&FileStatus> = files.iter().collect();
+    ui.horizontal(|ui| {
+        staging_control(ui, &group, true, intents);
+        let staged = snap.files.iter().filter(|f| f.staged()).count();
+        ui.label(RichText::new(format!("{} files · {staged} staged", files.len())).size(12.0))
+            .on_hover_text("Arrows navigate; Space stages / unstages. Status columns: staged changes, then working-tree changes.");
+    });
+    ui.add_space(4.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        if !conflicts.is_empty() {
-            header(ui, "Conflicts", conflicts.len(), None, intents);
-            for f in &conflicts {
-                file_entry(ui, repo, f, Area::Conflict, tools, intents);
-            }
-            ui.add_space(8.0);
+        if files.is_empty() {
+            hint(ui, "No changed files");
         }
-        header(ui, "Unstaged", unstaged.len(), Some(("Stage All", Intent::StageAll)), intents);
-        if unstaged.is_empty() {
-            hint(ui, "  No unstaged changes");
-        }
-        for f in &unstaged {
-            file_entry(ui, repo, f, Area::Unstaged, tools, intents);
-        }
-        ui.add_space(8.0);
-        header(ui, "Staged", staged.len(), Some(("Unstage All", Intent::UnstageAll)), intents);
-        if staged.is_empty() {
-            ui.label(RichText::new("  Stage files to include them in the next commit").size(12.0).color(pal.text_dim));
-        }
-        for f in &staged {
-            file_entry(ui, repo, f, Area::Staged, tools, intents);
-        }
+        ui.push_id(&repo.root, |ui| file_tree(ui, &files, repo.selection.as_ref(), lists.tree, tools, intents));
     });
 }
 
-fn file_entry(ui: &mut Ui, repo: &Repo, f: &FileStatus, area: Area, tools: ToolAvailability, intents: &mut Vec<Intent>) {
-    let pal = crate::theme::palette(ui.ctx());
-    let sel = match area {
-        Area::Conflict => Selection::Conflict(f.path.clone()),
-        Area::Unstaged => Selection::Unstaged(f.path.clone()),
-        Area::Staged => Selection::Staged(f.path.clone()),
-    };
-    let code = match area {
-        Area::Conflict => 'U',
-        Area::Unstaged => f.unstaged_code(),
-        Area::Staged => f.staged_code(),
-    };
-    let selected = repo.selection.as_ref() == Some(&sel);
-    let width = ui.available_width();
-    let label = match (&f.orig, area) {
-        (Some(orig), Area::Staged) => format!("{} ← {}", f.path, super::split_path(orig).0),
-        _ => f.path.clone(),
-    };
-    let response = file_row(ui, code, &label, selected, width);
-    let response = if area == Area::Conflict { response.on_hover_text(f.conflict_label()) } else { response };
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListKey {
+    File(String),
+    Folder(String),
+}
 
-    // Quick stage / unstage button on hover.
-    let quick = match area {
-        Area::Unstaged => Some(("+", "Stage", Intent::Stage(vec![f.path.clone()]))),
-        Area::Staged => Some(("−", "Unstage", Intent::Unstage(vec![f.path.clone()]))),
-        Area::Conflict => None,
-    };
-    let mut quick_clicked = false;
-    if let Some((icon, tip, intent)) = quick
-        && ui.rect_contains_pointer(response.rect)
-    {
-        let rect = egui::Rect::from_center_size(response.rect.right_center() - vec2(14.0, 0.0), vec2(20.0, 18.0));
-        let button = egui::Button::new(RichText::new(icon).strong().color(pal.accent)).fill(pal.panel);
-        if ui.put(rect, button).on_hover_text(tip).clicked() {
-            intents.push(intent);
-            quick_clicked = true;
+impl ListKey {
+    fn path(&self) -> &str {
+        match self {
+            Self::File(path) | Self::Folder(path) => path,
         }
     }
-    if response.clicked() && !quick_clicked {
+    fn parent(&self) -> Option<Self> {
+        self.path().rsplit_once('/').map(|(parent, _)| Self::Folder(parent.to_owned()))
+    }
+}
+
+#[derive(Clone, Default)]
+struct FileNavigation {
+    selected: Option<ListKey>,
+    last_file: Option<String>,
+}
+
+struct ListRow {
+    key: ListKey,
+    rect: egui::Rect,
+    indices: Vec<usize>,
+    folder: Option<(egui::Id, bool)>,
+}
+
+fn file_tree(
+    ui: &mut Ui,
+    files: &[FileStatus],
+    selection: Option<&Selection>,
+    tree: bool,
+    tools: ToolAvailability,
+    intents: &mut Vec<Intent>,
+) {
+    let focus_id = ui.make_persistent_id("file-navigation");
+    ui.interact(ui.available_rect_before_wrap(), focus_id, egui::Sense::focusable_noninteractive());
+    let mut navigation = ui.ctx().data_mut(|data| data.get_temp::<FileNavigation>(focus_id)).unwrap_or_default();
+    let selected_file = selection.map(|s| s.path().to_owned());
+    let focused = ui.memory(|memory| memory.has_focus(focus_id));
+    if navigation.last_file != selected_file {
+        if !focused || !matches!(navigation.selected, Some(ListKey::Folder(_))) {
+            navigation.selected = selected_file.clone().map(ListKey::File);
+        }
+        navigation.last_file = selected_file;
+    }
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut rows = Vec::new();
+    files::show_with_controls(ui, "working-files", tree, &paths, |ui, entry| match entry {
+        files::Entry::File { index, tree } => {
+            let file = &files[index];
+            let key = ListKey::File(file.path.clone());
+            let highlight = (navigation.selected.as_ref() == Some(&key)).then(|| Selection::for_file(file));
+            let response = ui.push_id(&file.path, |ui| file_entry(ui, highlight.as_ref(), file, tree, tools, intents)).inner;
+            rows.push(ListRow { key, rect: response.rect, indices: vec![index], folder: None });
+        }
+        files::Entry::Folder { name, path, id, indices } => {
+            let key = ListKey::Folder(path.to_owned());
+            let content_left = ui.cursor().left();
+            let background = ui.painter().add(egui::Shape::Noop);
+            let children: Vec<&FileStatus> = indices.iter().map(|i| &files[*i]).collect();
+            staging_control(ui, &children, false, intents);
+            let (staged, unstaged) = aggregate_status(&children);
+            status_cell(ui, staged, "Staged changes in this folder", None, intents);
+            status_cell(ui, unstaged, "Working-tree changes in this folder", None, intents);
+            ui.add(egui::Label::new(name).truncate().selectable(false));
+            let rect = ui.min_rect();
+            if navigation.selected.as_ref() == Some(&key) {
+                let highlight = egui::Rect::from_min_max(egui::pos2(content_left, rect.top()), rect.max);
+                ui.painter().set(background, egui::Shape::rect_filled(highlight, 4.0, crate::theme::palette(ui.ctx()).accent_bg));
+            }
+            let open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true).is_open();
+            rows.push(ListRow { key, rect, indices: indices.to_vec(), folder: Some((id, open)) });
+        }
+    });
+    // Collapsing animations can still paint children of a closed folder. Skip those for navigation.
+    for row in &mut rows {
+        if let Some((id, open)) = &mut row.folder {
+            *open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), *id, true).is_open();
+        }
+    }
+    let closed: std::collections::HashSet<_> =
+        rows.iter().filter(|r| matches!(r.folder, Some((_, false)))).map(|r| r.key.path().to_owned()).collect();
+    rows.retain(|row| {
+        let mut parent = row.key.path().rsplit_once('/').map(|(parent, _)| parent);
+        while let Some(path) = parent {
+            if closed.contains(path) {
+                return false;
+            }
+            parent = path.rsplit_once('/').map(|(parent, _)| parent);
+        }
+        true
+    });
+    reconcile_navigation(&mut navigation, &rows, selection);
+    let available =
+        ui.is_enabled() && ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) && !popup_was_open && !egui::Popup::is_any_open(ui.ctx());
+    if available
+        && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
+        && let Some(pos) = ui.ctx().pointer_interact_pos().filter(|p| ui.clip_rect().contains(*p))
+        && let Some(row) = rows.iter().find(|r| r.rect.contains(pos))
+    {
+        navigation.selected = Some(row.key.clone());
+        focus_list(ui, focus_id);
+        select_list_row(row, files, intents);
+    }
+    let active = ui.memory(|m| m.has_focus(focus_id) || m.focused().is_none());
+    if available && active && !ui.ctx().text_edit_focused() {
+        let keys = ui.input_mut(|input| {
+            let keys: Vec<_> = input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                        if modifiers.is_none()
+                            && matches!(
+                                key,
+                                egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Space
+                            ) =>
+                    {
+                        Some((*key, *repeat))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (key, _) in &keys {
+                input.consume_key(egui::Modifiers::NONE, *key);
+            }
+            keys
+        });
+        for (key, repeat) in keys {
+            focus_list(ui, focus_id);
+            if key == egui::Key::Space {
+                if !repeat && let Some(row) = rows.iter().find(|r| Some(&r.key) == navigation.selected.as_ref()) {
+                    let group: Vec<_> = row.indices.iter().map(|i| &files[*i]).collect();
+                    if let Some(action) = staging_state(&group, false).2 {
+                        intents.push(action);
+                    }
+                }
+            } else if navigate_rows(ui, &mut navigation, &rows, key) {
+                if let Some(row) = rows.iter().find(|r| Some(&r.key) == navigation.selected.as_ref()) {
+                    select_list_row(row, files, intents);
+                    ui.scroll_to_rect(row.rect, None);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(focus_id, navigation));
+}
+
+fn focus_list(ui: &mut Ui, id: egui::Id) {
+    ui.memory_mut(|m| {
+        if !m.has_focus(id) {
+            m.request_focus(id);
+        }
+        // Cancel egui's default directional focus traversal for keys handled by this list.
+        m.move_focus(egui::FocusDirection::None);
+        m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() });
+    });
+}
+
+fn reconcile_navigation(navigation: &mut FileNavigation, rows: &[ListRow], selection: Option<&Selection>) {
+    let mut target = navigation.selected.clone();
+    while let Some(key) = target {
+        if rows.iter().any(|row| row.key == key) {
+            navigation.selected = Some(key);
+            return;
+        }
+        target = key.parent();
+    }
+    navigation.selected = selection.map(|s| ListKey::File(s.path().to_owned())).filter(|key| rows.iter().any(|row| &row.key == key));
+}
+
+fn select_list_row(row: &ListRow, files: &[FileStatus], intents: &mut Vec<Intent>) {
+    if let ListKey::File(path) = &row.key {
+        let selection = Selection::for_file(&files[row.indices[0]]);
+        if !intents.iter().any(|i| matches!(i, Intent::Select(s) if s.path() == path)) {
+            intents.push(Intent::Select(selection));
+        }
+    }
+}
+
+fn navigate_rows(ui: &mut Ui, navigation: &mut FileNavigation, rows: &[ListRow], key: egui::Key) -> bool {
+    let current = rows.iter().position(|row| Some(&row.key) == navigation.selected.as_ref());
+    let target = match key {
+        egui::Key::ArrowDown => Some(current.map_or(0, |i| (i + 1).min(rows.len().saturating_sub(1)))),
+        egui::Key::ArrowUp => Some(current.map_or(rows.len().saturating_sub(1), |i| i.saturating_sub(1))),
+        egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+            let Some(index) = current else { return false };
+            let row = &rows[index];
+            let right = key == egui::Key::ArrowRight;
+            if let Some((id, open)) = row.folder
+                && open != right
+            {
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+                state.set_open(right);
+                state.store(ui.ctx());
+                return true;
+            }
+            if right {
+                rows.get(index + 1).filter(|next| next.key.path().starts_with(&format!("{}/", row.key.path()))).map(|_| index + 1)
+            } else {
+                row.key.parent().and_then(|parent| rows.iter().position(|r| r.key == parent))
+            }
+        }
+        _ => None,
+    };
+    if let Some(row) = target.and_then(|i| rows.get(i)) {
+        let changed = navigation.selected.as_ref() != Some(&row.key);
+        navigation.selected = Some(row.key.clone());
+        changed
+    } else {
+        false
+    }
+}
+
+/// Mixed checkboxes stage the remaining changes. Fully checked ones unstage.
+fn staging_state(files: &[&FileStatus], all: bool) -> (bool, bool, Option<Intent>) {
+    let eligible: Vec<_> = files.iter().filter(|f| f.kind != Kind::Conflict && (f.staged() || f.unstaged())).collect();
+    if eligible.is_empty() {
+        return (false, false, None);
+    }
+    let fully_staged = eligible.iter().all(|f| f.staged() && !f.unstaged());
+    let partial = !fully_staged && eligible.iter().any(|f| f.staged());
+    let paths =
+        if fully_staged { unstage_paths(files) } else { eligible.iter().filter(|f| f.unstaged()).map(|f| f.path.clone()).collect() };
+    let action = if all && files.iter().all(|f| f.kind != Kind::Conflict) {
+        if fully_staged { Intent::UnstageAll } else { Intent::StageAll }
+    } else if fully_staged {
+        Intent::Unstage(paths)
+    } else {
+        Intent::Stage(paths)
+    };
+    (fully_staged, partial, Some(action))
+}
+
+fn staging_control(ui: &mut Ui, files: &[&FileStatus], all: bool, intents: &mut Vec<Intent>) -> egui::Response {
+    let (fully_staged, partial, action) = staging_state(files, all);
+    let mut checked = fully_staged;
+    let response = ui.add_enabled(action.is_some(), egui::Checkbox::without_text(&mut checked).indeterminate(partial));
+    let response = response
+        .on_hover_text(if fully_staged {
+            "Unstage  (Space)"
+        } else if partial {
+            "Partly staged. Click or press Space to stage the remaining changes. Right-click a file to unstage it."
+        } else {
+            "Stage  (Space)"
+        })
+        .on_disabled_hover_text("No changes to stage, or conflicts need resolution first");
+    if response.changed()
+        && let Some(action) = action
+    {
+        intents.push(action);
+    }
+    response
+}
+
+fn unstage_paths(files: &[&FileStatus]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for file in files.iter().filter(|f| f.staged()) {
+        paths.push(file.path.clone());
+        if file.x == 'R'
+            && let Some(original) = &file.orig
+        {
+            paths.push(original.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn aggregate_status(files: &[&FileStatus]) -> (char, char) {
+    let combine = |staged: bool| {
+        if files.iter().any(|f| f.kind == Kind::Conflict) {
+            return 'U';
+        }
+        let mut code = '.';
+        for f in files {
+            let next = if f.kind == Kind::Conflict {
+                'U'
+            } else if staged && f.staged() {
+                f.staged_code()
+            } else if !staged && f.unstaged() {
+                f.unstaged_code()
+            } else {
+                '.'
+            };
+            if next == '.' {
+                continue;
+            }
+            if code != '.' && code != next {
+                return '*';
+            }
+            code = next;
+        }
+        code
+    };
+    (combine(true), combine(false))
+}
+
+fn status_cell(ui: &mut Ui, code: char, tip: &str, selection: Option<Selection>, intents: &mut Vec<Intent>) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(16.0, 16.0), if selection.is_some() { egui::Sense::click() } else { egui::Sense::hover() });
+    if code != '.' {
+        let pal = crate::theme::palette(ui.ctx());
+        let color = super::status_color(pal, code);
+        ui.painter().rect_filled(rect, 3.0, color.gamma_multiply(0.18));
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, code, egui::FontId::monospace(10.5), color);
+    }
+    if response.clicked()
+        && let Some(selection) = selection
+    {
+        intents.push(Intent::Select(selection));
+    }
+    response.on_hover_text(tip)
+}
+
+fn file_entry(
+    ui: &mut Ui,
+    selection: Option<&Selection>,
+    f: &FileStatus,
+    tree: bool,
+    tools: ToolAvailability,
+    intents: &mut Vec<Intent>,
+) -> egui::Response {
+    let pal = crate::theme::palette(ui.ctx());
+    let sel = Selection::for_file(f);
+    let selected = selection.is_some_and(|s| s.path() == f.path);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, 4.0, pal.accent_bg);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 4.0, pal.hover);
+    }
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+    child.spacing_mut().item_spacing.x = 6.0;
+    let stage = staging_control(&mut child, &[f], false, intents);
+    let (staged_code, unstaged_code) = aggregate_status(&[f]);
+    let staged = status_cell(
+        &mut child,
+        staged_code,
+        "Staged changes · click to view",
+        f.staged().then(|| Selection::Staged(f.path.clone())),
+        intents,
+    );
+    let unstaged = status_cell(
+        &mut child,
+        unstaged_code,
+        "Working-tree changes · click to view",
+        f.unstaged().then(|| Selection::Unstaged(f.path.clone())),
+        intents,
+    );
+    let path = if tree { super::split_path(&f.path).0 } else { &f.path };
+    let name = match &f.orig {
+        Some(orig) => format!("{path} ← {}", super::split_path(orig).0),
+        None => path.to_owned(),
+    };
+    // The file name and folder use separate labels in flat mode, as in History.
+    let (name, folder) = super::split_path(&name);
+    child.add(egui::Label::new(RichText::new(name).color(pal.text)).truncate().selectable(false));
+    if !folder.is_empty() {
+        child.add(egui::Label::new(RichText::new(folder).size(11.5).color(pal.text_dim)).truncate().selectable(false));
+    }
+    let control_clicked = stage.clicked() || staged.clicked() || unstaged.clicked();
+    if response.clicked() && !control_clicked {
         intents.push(Intent::Select(sel.clone()));
     }
-    if response.double_clicked() {
-        match area {
-            Area::Unstaged => intents.push(Intent::Stage(vec![f.path.clone()])),
-            Area::Staged => intents.push(Intent::Unstage(vec![f.path.clone()])),
-            Area::Conflict if tools.merge => intents.push(Intent::MergeTool(f.clone())),
-            Area::Conflict => {}
+    if response.double_clicked() && !control_clicked {
+        if f.kind == Kind::Conflict && tools.merge {
+            intents.push(Intent::MergeTool(f.clone()));
+        } else if f.unstaged() {
+            intents.push(Intent::Stage(vec![f.path.clone()]));
+        } else if f.staged() {
+            intents.push(Intent::Unstage(unstage_paths(&[f])));
         }
     }
     response.context_menu(|ui| {
-        match area {
-            Area::Conflict => {
-                if ui.add_enabled(tools.merge, egui::Button::new("Open in Merge Tool")).clicked() {
-                    intents.push(Intent::MergeTool(f.clone()));
-                }
-                if ui.button("Use Ours").clicked() {
-                    intents.push(Intent::Resolve(f.clone(), Resolution::Ours));
-                }
-                if ui.button("Use Theirs").clicked() {
-                    intents.push(Intent::Resolve(f.clone(), Resolution::Theirs));
-                }
-                if ui.button("Mark Resolved").clicked() {
-                    intents.push(Intent::Resolve(f.clone(), Resolution::AsIs));
-                }
+        if f.kind == Kind::Conflict {
+            if ui.add_enabled(tools.merge, egui::Button::new("Open in Merge Tool")).clicked() {
+                intents.push(Intent::MergeTool(f.clone()));
             }
-            Area::Unstaged => {
-                if ui.button("Stage").clicked() {
+            if ui.button("Use Ours").clicked() {
+                intents.push(Intent::Resolve(f.clone(), Resolution::Ours));
+            }
+            if ui.button("Use Theirs").clicked() {
+                intents.push(Intent::Resolve(f.clone(), Resolution::Theirs));
+            }
+            if ui.button("Mark Resolved").clicked() {
+                intents.push(Intent::Resolve(f.clone(), Resolution::AsIs));
+            }
+        } else {
+            if f.unstaged() {
+                if ui.button(if f.staged() { "Stage Remaining Changes" } else { "Stage" }).clicked() {
                     intents.push(Intent::Stage(vec![f.path.clone()]));
                 }
-                if ui.add_enabled(tools.diff, egui::Button::new("Open in External Diff")).clicked() {
-                    intents.push(Intent::ExternalDiff(sel.clone()));
+                if ui.button("View Unstaged Changes").clicked() {
+                    intents.push(Intent::Select(Selection::Unstaged(f.path.clone())));
                 }
                 if ui.button(RichText::new("Discard Changes…").color(pal.del_fg)).clicked() {
                     intents.push(Intent::Discard(f.clone()));
                 }
             }
-            Area::Staged => {
+            if f.staged() {
                 if ui.button("Unstage").clicked() {
-                    intents.push(Intent::Unstage(vec![f.path.clone()]));
+                    intents.push(Intent::Unstage(unstage_paths(&[f])));
                 }
-                if ui.add_enabled(tools.diff, egui::Button::new("Open in External Diff")).clicked() {
-                    intents.push(Intent::ExternalDiff(sel.clone()));
+                if ui.button("View Staged Changes").clicked() {
+                    intents.push(Intent::Select(Selection::Staged(f.path.clone())));
                 }
+            }
+            if (f.staged() || f.unstaged()) && ui.add_enabled(tools.diff, egui::Button::new("Open in External Diff")).clicked() {
+                intents.push(Intent::ExternalDiff(sel.clone()));
             }
         }
         ui.separator();
@@ -287,6 +631,7 @@ fn file_entry(ui: &mut Ui, repo: &Repo, f: &FileStatus, area: Area, tools: ToolA
             intents.push(Intent::Copy(f.path.clone()));
         }
     });
+    response.on_hover_text(if f.kind == Kind::Conflict { format!("{}\nConflict: {}", f.path, f.conflict_label()) } else { f.path.clone() })
 }
 
 fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, intents: &mut Vec<Intent>) {
@@ -294,13 +639,27 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
     let staged = snap.files.iter().filter(|f| f.staged()).count();
     let unstaged = snap.files.iter().filter(|f| f.unstaged()).count();
     let conflicts = snap.conflicts().count();
+    super::field_label(ui, "Subject");
     ui.add(
-        egui::TextEdit::multiline(&mut repo.commit_msg)
-            .hint_text("Commit message\n\nSummary in the first line, details below.")
-            .desired_rows(4)
+        egui::TextEdit::singleline(&mut repo.commit_subject)
+            .id_salt(("commit-subject", &repo.root))
+            .hint_text("Commit subject")
             .desired_width(f32::INFINITY)
             .font(egui::TextStyle::Body),
     );
+    ui.add_space(6.0);
+    super::field_label(ui, "Description (optional)");
+    egui::ScrollArea::vertical().id_salt(("commit-description-scroll", &repo.root)).max_height(110.0).auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut repo.commit_description)
+                    .id_salt(("commit-description", &repo.root))
+                    .hint_text("Describe why these changes were made…")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Body),
+            );
+        });
     ui.add_space(6.0);
     let normal = snap.state == RepoState::Normal;
     if normal {
@@ -314,7 +673,7 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
         }
         ui.add_space(4.0);
     }
-    let has_message = !repo.commit_msg.trim().is_empty();
+    let has_subject = !repo.commit_subject.trim().is_empty();
     let branch = snap.current_branch().unwrap_or("detached HEAD");
     ui.horizontal(|ui| {
         let (label, intent, enabled) = if !normal {
@@ -322,24 +681,23 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
                 RepoState::Merging => "Commit Merge".to_owned(),
                 other => format!("Continue {}", other.label().replace(" in progress", "")),
             };
-            (label, Intent::ContinueOp, conflicts == 0 && (has_message || snap.state != RepoState::Merging))
+            (label, Intent::ContinueOp, conflicts == 0 && (has_subject || snap.state != RepoState::Merging))
         } else if staged == 0 && unstaged > 0 && !repo.amend {
-            (format!("Stage All & Commit to {branch}"), Intent::Commit { stage_all: true }, has_message)
+            (format!("Stage All & Commit to {branch}"), Intent::Commit { stage_all: true }, has_subject)
         } else {
             let verb = if repo.amend { "Amend" } else { "Commit" };
-            (format!("{verb} {staged} to {branch}"), Intent::Commit { stage_all: false }, has_message && (staged > 0 || repo.amend))
+            (format!("{verb} {staged} to {branch}"), Intent::Commit { stage_all: false }, has_subject && (staged > 0 || repo.amend))
         };
         let width = ui.available_width();
-        let button = egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE))
-            .fill(pal.accent)
-            .min_size(vec2(width, 30.0));
+        let button =
+            egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(pal.accent).min_size(vec2(width, 30.0));
         if ui
             .add_enabled(enabled, button)
             .on_hover_text(format!("{}↩", super::cmd()))
             .on_disabled_hover_text(if conflicts > 0 {
                 "Resolve all conflicts first"
-            } else if !has_message {
-                "Enter a commit message"
+            } else if !has_subject {
+                "Enter a commit subject"
             } else {
                 "Stage changes to commit"
             })
@@ -348,4 +706,316 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
             intents.push(intent);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, x: char, y: char, kind: Kind) -> FileStatus {
+        FileStatus { path: path.into(), orig: None, x, y, kind }
+    }
+
+    struct ListHarness {
+        ctx: egui::Context,
+        files: Vec<FileStatus>,
+        selection: Option<Selection>,
+        tree: bool,
+        time: f64,
+        focus_next: bool,
+    }
+
+    impl ListHarness {
+        fn new(files: Vec<FileStatus>, tree: bool) -> Self {
+            let selection = files.first().map(Selection::for_file);
+            Self { ctx: egui::Context::default(), files, selection, tree, time: 0.0, focus_next: true }
+        }
+
+        fn frame(
+            &mut self,
+            events: Vec<egui::Event>,
+            editor: Option<(&mut String, bool)>,
+            modal: bool,
+        ) -> (Vec<Intent>, Option<ListKey>, f32) {
+            self.time += 0.1;
+            let mut intents = Vec::new();
+            let mut navigation = None;
+            let mut scroll = 0.0;
+            let mut editor = editor;
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(self.time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 260.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some((text, focus)) = &mut editor {
+                        let response = ui.text_edit_singleline(*text);
+                        if *focus {
+                            response.request_focus();
+                        }
+                    }
+                    let shown = egui::ScrollArea::vertical().id_salt("test-file-navigation").max_height(85.0).show(ui, |ui| {
+                        let id = ui.make_persistent_id("file-navigation");
+                        if self.focus_next {
+                            focus_list(ui, id);
+                        }
+                        file_tree(
+                            ui,
+                            &self.files,
+                            self.selection.as_ref(),
+                            self.tree,
+                            ToolAvailability { diff: false, merge: false },
+                            &mut intents,
+                        );
+                        navigation = ui.ctx().data(|data| data.get_temp::<FileNavigation>(id)).and_then(|n| n.selected);
+                    });
+                    scroll = shown.state.offset.y;
+                    if modal {
+                        egui::Modal::new(egui::Id::new("test-modal")).show(ui.ctx(), |ui| {
+                            ui.label("Dialog");
+                        });
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            self.focus_next = false;
+            for intent in &intents {
+                if let Intent::Select(selection) = intent {
+                    self.selection = Some(selection.clone());
+                }
+            }
+            (intents, navigation, scroll)
+        }
+
+        fn key(&mut self, key: egui::Key) -> (Vec<Intent>, Option<ListKey>, f32) {
+            self.frame(key_events(key), None, false)
+        }
+    }
+
+    fn key_events(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+            .collect()
+    }
+
+    #[test]
+    fn arrows_select_files_and_space_uses_checkbox_staging_rules() {
+        let mut list = ListHarness::new(vec![file("a", '.', 'M', Kind::Tracked), file("b", 'M', 'M', Kind::Tracked)], false);
+        list.frame(vec![], None, false);
+        assert!(matches!(list.key(egui::Key::ArrowDown).0.as_slice(), [Intent::Select(Selection::Unstaged(path))] if path == "b"));
+        assert!(matches!(list.key(egui::Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["b"]));
+        list.files[1].y = '.';
+        list.selection = Some(Selection::Staged("b".into()));
+        assert!(matches!(list.key(egui::Key::Space).0.as_slice(), [Intent::Unstage(paths)] if paths == &["b"]));
+        assert!(matches!(list.key(egui::Key::ArrowUp).0.as_slice(), [Intent::Select(Selection::Unstaged(path))] if path == "a"));
+        assert!(list.key(egui::Key::ArrowUp).0.is_empty());
+    }
+
+    #[test]
+    fn clicking_a_file_gives_the_list_keyboard_focus() {
+        let mut list = ListHarness::new(vec![file("a", '.', 'M', Kind::Tracked), file("b", '.', 'M', Kind::Tracked)], false);
+        list.focus_next = false;
+        list.frame(vec![], None, false);
+        let pos = egui::pos2(150.0, 42.0);
+        let click =
+            |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        list.frame(vec![egui::Event::PointerMoved(pos), click(true)], None, false);
+        assert_eq!(list.frame(vec![click(false)], None, false).1, Some(ListKey::File("b".into())));
+        assert!(matches!(list.key(egui::Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["b"]));
+        assert_eq!(list.key(egui::Key::ArrowUp).1, Some(ListKey::File("a".into())));
+    }
+
+    #[test]
+    fn tree_arrows_expand_collapse_and_skip_hidden_children() {
+        let mut list = ListHarness::new(
+            vec![file("src/a", '.', 'M', Kind::Tracked), file("src/b", '.', 'M', Kind::Tracked), file("z", '.', 'M', Kind::Tracked)],
+            true,
+        );
+        list.frame(vec![], None, false);
+        assert_eq!(list.key(egui::Key::ArrowLeft).1, Some(ListKey::Folder("src".into())));
+        list.key(egui::Key::ArrowLeft);
+        assert_eq!(list.key(egui::Key::ArrowDown).1, Some(ListKey::File("z".into())));
+        assert_eq!(list.key(egui::Key::ArrowUp).1, Some(ListKey::Folder("src".into())));
+        list.key(egui::Key::ArrowRight);
+        assert_eq!(list.key(egui::Key::ArrowRight).1, Some(ListKey::File("src/a".into())));
+        list.key(egui::Key::ArrowLeft);
+        assert!(matches!(list.key(egui::Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["src/a", "src/b"]));
+    }
+
+    #[test]
+    fn typing_dialogs_conflicts_and_space_repeat_do_not_stage_files() {
+        let mut list = ListHarness::new(vec![file("a", '.', 'M', Kind::Tracked)], false);
+        list.frame(vec![], None, false);
+        let mut message = "message".to_owned();
+        list.frame(vec![], Some((&mut message, true)), false);
+        let mut events = key_events(egui::Key::Space);
+        events.push(egui::Event::Text(" ".into()));
+        events.extend(key_events(egui::Key::ArrowDown));
+        assert!(list.frame(events, Some((&mut message, false)), false).0.is_empty());
+        assert!(message.contains(' '));
+        list.focus_next = true;
+        list.frame(vec![], None, false);
+        let held_space =
+            egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(matches!(list.frame(vec![held_space.clone()], None, false).0.as_slice(), [Intent::Stage(_)]));
+        assert!(list.frame(vec![held_space], None, false).0.is_empty());
+        list.frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            None,
+            true,
+        );
+        assert!(list.frame(key_events(egui::Key::Space), None, true).0.is_empty());
+        for file in [file("a", '.', '.', Kind::Tracked), file("a", 'U', 'U', Kind::Conflict)] {
+            let mut list = ListHarness::new(vec![file], false);
+            list.frame(vec![], None, false);
+            assert!(list.key(egui::Key::Space).0.is_empty());
+        }
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_into_view() {
+        let files = (0..20).map(|i| file(&format!("file-{i:02}"), '.', 'M', Kind::Tracked)).collect();
+        let mut list = ListHarness::new(files, false);
+        list.frame(vec![], None, false);
+        for _ in 0..19 {
+            list.key(egui::Key::ArrowDown);
+        }
+        assert_eq!(list.selection.as_ref().map(Selection::path), Some("file-19"));
+        let (_, _, scroll) = list.frame(vec![], None, false);
+        assert!(scroll > 0.0);
+    }
+
+    fn checkbox_action(files: &[FileStatus], all: bool) -> Vec<Intent> {
+        let ctx = egui::Context::default();
+        let draw = |events| {
+            let mut intents = Vec::new();
+            let mut rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let group: Vec<_> = files.iter().collect();
+                rect = staging_control(ui, &group, all, &mut intents).rect;
+            });
+            output.textures_delta.clear();
+            (rect, intents)
+        };
+        let pos = draw(vec![]).0.center();
+        let click =
+            |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+        draw(vec![click(false)]).1
+    }
+
+    #[test]
+    fn changed_and_unchanged_paths_form_one_list_without_duplicate_partial_files() {
+        let snapshot = crate::git::repo::Snapshot {
+            head: crate::git::parse::Head::default(),
+            files: vec![
+                file("src/partial", 'M', 'M', Kind::Tracked),
+                file("src/staged", 'M', '.', Kind::Tracked),
+                file("src/dirty", '.', 'M', Kind::Tracked),
+                file("src/conflict", 'U', 'U', Kind::Conflict),
+            ],
+            unchanged: vec!["src/clean".into()],
+            branches: Vec::new(),
+            tags: Vec::new(),
+            remotes: Vec::new(),
+            state: RepoState::Normal,
+            log: Vec::new(),
+            history_scope: crate::git::repo::HistoryScope::Head,
+            merge_msg: None,
+        };
+        let files = visible_files(&snapshot, true);
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["src/clean", "src/conflict", "src/dirty", "src/partial", "src/staged"]
+        );
+        assert_eq!(visible_files(&snapshot, false).len(), 4);
+        assert!(files.iter().find(|f| f.path == "src/partial").is_some_and(|f| f.staged() && f.unstaged()));
+    }
+
+    #[test]
+    fn file_checkboxes_stage_unstage_and_handle_partial_files_and_renames() {
+        for f in [file("a", '.', 'M', Kind::Tracked), file("a", 'M', 'M', Kind::Tracked), file("a", '?', '?', Kind::Untracked)] {
+            assert!(matches!(checkbox_action(&[f], false).as_slice(), [Intent::Stage(paths)] if paths == &["a"]));
+        }
+        assert!(
+            matches!(checkbox_action(&[file("a", 'M', '.', Kind::Tracked)], false).as_slice(), [Intent::Unstage(paths)] if paths == &["a"])
+        );
+        let mut renamed = file("new", 'R', '.', Kind::Tracked);
+        renamed.orig = Some("old".into());
+        assert!(matches!(checkbox_action(&[renamed], false).as_slice(), [Intent::Unstage(paths)] if paths == &["new", "old"]));
+        for f in [file("a", '.', '.', Kind::Tracked), file("a", 'U', 'U', Kind::Conflict)] {
+            assert!(checkbox_action(&[f], false).is_empty());
+        }
+    }
+
+    #[test]
+    fn folder_checkboxes_exclude_conflicts_and_already_staged_files_when_staging() {
+        let group = [
+            file("src/a", 'M', '.', Kind::Tracked),
+            file("src/b", '.', 'M', Kind::Tracked),
+            file("src/c", 'U', 'U', Kind::Conflict),
+            file("src/d", '.', '.', Kind::Tracked),
+        ];
+        assert!(matches!(checkbox_action(&group, false).as_slice(), [Intent::Stage(paths)] if paths == &["src/b"]));
+        assert!(matches!(checkbox_action(&group, true).as_slice(), [Intent::Stage(paths)] if paths == &["src/b"]));
+        assert!(matches!(checkbox_action(&group[..2], true).as_slice(), [Intent::StageAll]));
+        assert!(matches!(checkbox_action(&[group[0].clone()], true).as_slice(), [Intent::UnstageAll]));
+    }
+
+    #[test]
+    fn partially_staged_files_have_one_row_and_both_diffs_are_selectable() {
+        let ctx = egui::Context::default();
+        let f = file("src/a.rs", 'M', 'M', Kind::Tracked);
+        let draw = |events| {
+            let mut intents = Vec::new();
+            let mut row = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 100.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    row = file_entry(ui, None, &f, false, ToolAvailability { diff: false, merge: false }, &mut intents).rect;
+                },
+            );
+            let badges: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect.size() == vec2(16.0, 16.0) => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+            (row, badges, intents)
+        };
+        let (row, badges, _) = draw(vec![]);
+        assert_eq!(badges.len(), 2);
+        let click_at = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (index, badge) in badges.iter().enumerate() {
+            let pos = badge.center();
+            draw(vec![egui::Event::PointerMoved(pos), click_at(pos, true)]);
+            let (_, _, intents) = draw(vec![click_at(pos, false)]);
+            let expected = if index == 0 { Selection::Staged(f.path.clone()) } else { Selection::Unstaged(f.path.clone()) };
+            assert!(matches!(intents.as_slice(), [Intent::Select(selection)] if selection == &expected));
+        }
+        let checkbox = row.left_center() + vec2(12.0, 0.0);
+        draw(vec![egui::Event::PointerMoved(checkbox), click_at(checkbox, true)]);
+        assert!(matches!(draw(vec![click_at(checkbox, false)]).2.as_slice(), [Intent::Stage(paths)] if paths == &["src/a.rs"]));
+    }
 }

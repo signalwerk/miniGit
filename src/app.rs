@@ -10,7 +10,7 @@ use egui::{Align, Key, Layout, Margin, Modifiers, RichText, Stroke, Ui, Viewport
 
 use crate::askpass::{AskPass, Prompt, PromptKind};
 use crate::git::parse::{Branch, ChangedFile, FileStatus, Kind};
-use crate::git::repo::{self, CommitDetail, PullMode, PushOptions, RepoState, Resolution, Snapshot, Source};
+use crate::git::repo::{self, CommitDetail, HistoryScope, PullMode, PushOptions, RepoState, Resolution, Snapshot, Source};
 use crate::git::{AskPassEnv, Git, GitError};
 use crate::platform::{self, Action};
 use crate::text::TextDoc;
@@ -30,6 +30,7 @@ const LOG_LIMIT: usize = 1000;
 pub struct Settings {
     pub theme: ThemeChoice,
     pub recent: Vec<String>,
+    pub projects: Vec<String>,
     pub last_repo: Option<String>,
     pub reopen_last: bool,
     /// Empty: find git on PATH.
@@ -42,6 +43,7 @@ pub struct Settings {
     /// Tools were detected once on first launch.
     pub tools_detected: bool,
     pub diff: DiffSettings,
+    pub files: widgets::files::FileListSettings,
     pub auto_update: bool,
     pub log_open: bool,
     pub history_all: bool,
@@ -53,6 +55,7 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::default(),
             recent: Vec::new(),
+            projects: Vec::new(),
             last_repo: None,
             reopen_last: true,
             git_path: String::new(),
@@ -63,6 +66,7 @@ impl Default for Settings {
             merge_cmd: String::new(),
             tools_detected: false,
             diff: DiffSettings::default(),
+            files: widgets::files::FileListSettings::default(),
             auto_update: true,
             log_open: false,
             history_all: false,
@@ -80,6 +84,11 @@ impl Settings {
         self.last_repo = Some(p);
     }
 
+    pub fn bookmark(&mut self, path: String) {
+        self.projects.retain(|p| p != &path);
+        self.projects.insert(0, path);
+    }
+
     pub fn default_clone_dir(&self) -> String {
         if !self.clone_dir.is_empty() {
             return self.clone_dir.clone();
@@ -94,15 +103,16 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum View {
     Changes,
     History,
 }
 
 /// What the diff view shows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Selection {
+    Unchanged(String),
     Unstaged(String),
     Staged(String),
     Conflict(String),
@@ -110,9 +120,16 @@ pub enum Selection {
 }
 
 impl Selection {
+    pub fn for_file(file: &FileStatus) -> Self {
+        if file.kind == Kind::Conflict { Self::Conflict(file.path.clone()) }
+        else if file.unstaged() { Self::Unstaged(file.path.clone()) }
+        else if file.staged() { Self::Staged(file.path.clone()) }
+        else { Self::Unchanged(file.path.clone()) }
+    }
+
     pub fn path(&self) -> &str {
         match self {
-            Self::Unstaged(p) | Self::Staged(p) | Self::Conflict(p) => p,
+            Self::Unchanged(p) | Self::Unstaged(p) | Self::Staged(p) | Self::Conflict(p) => p,
             Self::CommitFile { file, .. } => &file.path,
         }
     }
@@ -155,12 +172,18 @@ pub enum Intent {
     RemoveRemote(String),
     SelectCommit(String),
     ShowView(View),
+    ShowHistoryRef(Option<String>),
     Open(PathBuf),
     InitAt(PathBuf),
     CloneDialog,
     PickOpen,
+    PickProject,
+    AddProject(PathBuf),
     PickInit,
     RemoveRecent(String),
+    Bookmark(String),
+    RemoveBookmark(String),
+    RemoveRepository { path: String, trash: bool },
     Reveal(Option<String>),
     Copy(String),
     Refresh,
@@ -192,11 +215,13 @@ pub struct Repo {
     pub diff: Option<DiffView>,
     pub diff_generation: u64,
     pub diff_error: Option<String>,
-    pub commit_msg: String,
+    pub commit_subject: String,
+    pub commit_description: String,
     pub amend: bool,
     pub selected_commit: Option<String>,
     pub detail: Option<CommitDetail>,
     pub history_filter: String,
+    pub history_ref: Option<String>,
     refreshing: bool,
     refresh_again: bool,
 }
@@ -214,13 +239,47 @@ impl Repo {
             diff: None,
             diff_generation: 0,
             diff_error: None,
-            commit_msg: String::new(),
+            commit_subject: String::new(),
+            commit_description: String::new(),
             amend: false,
             selected_commit: None,
             detail: None,
             history_filter: String::new(),
+            history_ref: None,
             refreshing: false,
             refresh_again: false,
+        }
+    }
+
+    fn commit_message(&self) -> String {
+        let subject = self.commit_subject.trim();
+        let description = self.commit_description.trim_matches(['\r', '\n']);
+        if description.trim().is_empty() { subject.to_owned() }
+        else { format!("{subject}\n\n{description}") }
+    }
+
+    fn set_commit_message(&mut self, message: &str) {
+        let normalized = message.replace("\r\n", "\n");
+        let message = normalized.trim_matches('\n');
+        let (subject, description) = message.split_once('\n').unwrap_or((message, ""));
+        self.commit_subject = subject.trim().to_owned();
+        self.commit_description = description.trim_matches('\n').to_owned();
+    }
+
+    fn commit_draft_is_empty(&self) -> bool {
+        self.commit_subject.trim().is_empty() && self.commit_description.trim().is_empty()
+    }
+
+    fn clear_commit_message(&mut self) {
+        self.commit_subject.clear();
+        self.commit_description.clear();
+    }
+
+    pub fn history_scope(&self, all: bool) -> HistoryScope {
+        match &self.history_ref {
+            Some(reference) => HistoryScope::Reference(reference.clone()),
+            None if all => HistoryScope::All,
+            None => HistoryScope::Head,
         }
     }
 
@@ -238,6 +297,7 @@ struct PromptState {
 #[derive(Clone, Copy)]
 enum PickPurpose {
     Open,
+    Project,
     Init,
     CloneParent,
 }
@@ -265,6 +325,9 @@ pub struct PrefsState {
 
 pub struct MiniGitApp {
     pub settings: Settings,
+    projects: Option<crate::projects::Projects>,
+    session: Option<crate::session::Session>,
+    session_poll: std::time::Instant,
     git: Git,
     worker: Worker,
     askpass: Option<AskPass>,
@@ -286,7 +349,7 @@ pub struct MiniGitApp {
 }
 
 impl MiniGitApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, overview: bool, session: Option<crate::session::Session>) -> Self {
         let ctx = cc.egui_ctx.clone();
         platform::set_context(&ctx);
         #[cfg(target_os = "macos")]
@@ -294,7 +357,23 @@ impl MiniGitApp {
         install_fonts(&ctx);
         theme::install(&ctx);
         let mut settings: Settings =
-            cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+            session.as_ref().map(|s| s.settings.clone())
+                .or_else(|| cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY))).unwrap_or_default();
+        if let Some(session) = &session {
+            settings.files = session.window.files.clone();
+            if session.restored {
+                settings.diff = session.window.diff.clone();
+                settings.history_all = session.window.history_all;
+                settings.log_open = session.window.log_open;
+            }
+        }
+        let projects = crate::projects::Projects::user_preferences();
+        if let Some(store) = &projects {
+            match store.migrate(&settings.projects) {
+                Ok(saved) => settings.projects = saved,
+                Err(e) => log::warn!("Could not load repositories: {e}"),
+            }
+        }
         settings.theme.apply(&ctx);
         let askpass = AskPass::start(ctx.clone());
         let env = askpass.as_ref().and_then(|a| {
@@ -309,6 +388,9 @@ impl MiniGitApp {
         let git_missing = git.version().err().map(|e| e.message);
         let mut app = Self {
             settings,
+            projects,
+            session,
+            session_poll: std::time::Instant::now(),
             git,
             worker: Worker::new(ctx.clone()),
             askpass,
@@ -331,16 +413,22 @@ impl MiniGitApp {
         if app.settings.auto_update {
             app.updater.check(&ctx);
         }
+        let restored = app.session.as_ref().filter(|s| s.restored).map(|s| s.window.clone());
         let start = open.or_else(|| {
+            if overview || restored.is_some() { return None; }
             app.settings
                 .reopen_last
                 .then(|| app.settings.last_repo.clone().map(PathBuf::from))
                 .flatten()
                 .filter(|p| p.is_dir())
         });
-        if let Some(path) = start {
+        if let Some(saved) = restored.and_then(|w| w.repository) {
+            app.restore_repository(saved);
+            app.refresh();
+        } else if let Some(path) = start {
             app.open(path);
         }
+        app.checkpoint_session();
         // Screenshot automation: start in a given view or dialog.
         match std::env::var("MINIGIT_VIEW").as_deref() {
             Ok("history") => {
@@ -358,10 +446,45 @@ impl MiniGitApp {
     // ------------------------------------------------------------------
     // Repository lifecycle
 
+    fn window_session(&self) -> crate::session::Window {
+        crate::session::Window {
+            files: self.settings.files.clone(), diff: self.settings.diff.clone(),
+            history_all: self.settings.history_all, log_open: self.settings.log_open,
+            repository: self.repo.as_ref().map(|r| crate::session::Repository {
+                root: r.root.clone(), subject: r.commit_subject.clone(), description: r.commit_description.clone(),
+                amend: r.amend, view: r.view, history_ref: r.history_ref.clone(), history_filter: r.history_filter.clone(),
+                selected_commit: r.selected_commit.clone(), selection: r.selection.clone(),
+            }),
+        }
+    }
+
+    fn checkpoint_session(&mut self) {
+        let window = self.window_session();
+        if let Some(session) = &mut self.session && let Err(e) = session.checkpoint(window) {
+            log::error!("Could not save window session: {e}");
+        }
+    }
+
+    fn restore_repository(&mut self, saved: crate::session::Repository) {
+        // Restore the draft even if the repository has moved or is temporarily unavailable.
+        self.repo = Some(Repo::new(saved.root));
+        if let Some(repo) = &mut self.repo {
+            repo.commit_subject = saved.subject;
+            repo.commit_description = saved.description;
+            repo.amend = saved.amend;
+            repo.view = saved.view;
+            repo.history_ref = saved.history_ref;
+            repo.history_filter = saved.history_filter;
+            repo.selected_commit = saved.selected_commit;
+            repo.selection = saved.selection;
+        }
+    }
+
     fn open(&mut self, path: PathBuf) {
         match repo::discover(&self.git, &path) {
             Ok(root) => {
                 self.settings.add_recent(&root);
+                self.save_project(root.to_string_lossy().into_owned(), false);
                 self.repo = Some(Repo::new(root));
                 self.refresh();
             }
@@ -378,6 +501,44 @@ impl MiniGitApp {
         }
     }
 
+    fn sync_projects(&mut self) {
+        if let Some(store) = &self.projects {
+            match store.load() {
+                Ok(saved) => self.settings.projects = saved,
+                Err(e) => log::warn!("Could not reload repositories: {e}"),
+            }
+        }
+    }
+
+    fn save_project(&mut self, path: String, remove: bool) {
+        if let Some(store) = &self.projects {
+            let result = if remove { store.remove(&path) } else { store.add(path) };
+            match result {
+                Ok(saved) => self.settings.projects = saved,
+                Err(e) => self.notify_error(&format!("Could not save repositories: {e}")),
+            }
+        } else if remove {
+            self.settings.projects.retain(|p| p != &path);
+        } else {
+            self.settings.bookmark(path);
+        }
+    }
+
+    fn forget_repository(&mut self, path: &str) {
+        self.save_project(path.to_owned(), true);
+        self.settings.recent.retain(|p| p != path);
+        if self.settings.last_repo.as_deref() == Some(path) { self.settings.last_repo = None; }
+    }
+
+    fn add_project(&mut self, path: PathBuf) {
+        match discover_project(&self.git, &path) {
+            Ok(root) => {
+                self.save_project(root.to_string_lossy().into_owned(), false);
+            }
+            Err(e) => self.show_error("Could not add repository", e),
+        }
+    }
+
     fn close_repo(&mut self) {
         self.repo = None;
         self.settings.last_repo = None;
@@ -390,9 +551,13 @@ impl MiniGitApp {
             return;
         }
         repo.refreshing = true;
-        let (git, root, all) = (self.git.clone(), repo.root.clone(), self.settings.history_all);
+        let (git, root, scope) = (self.git.clone(), repo.root.clone(), repo.history_scope(self.settings.history_all));
         self.worker.serial("", move || Done::Snapshot {
-            result: repo::snapshot(&git, &root, all, LOG_LIMIT).map(Box::new),
+            result: match &scope {
+                HistoryScope::Head => repo::snapshot(&git, &root, false, LOG_LIMIT),
+                HistoryScope::All => repo::snapshot(&git, &root, true, LOG_LIMIT),
+                HistoryScope::Reference(_) => repo::snapshot_history(&git, &root, &scope, LOG_LIMIT),
+            }.map(Box::new),
             root,
         });
     }
@@ -435,10 +600,13 @@ impl MiniGitApp {
                 let Some(repo) = self.repo.as_mut().filter(|r| r.root == root) else { return };
                 repo.refreshing = false;
                 match result {
+                    Ok(snap) if snap.history_scope != repo.history_scope(self.settings.history_all) => {
+                        repo.refresh_again = true;
+                    }
                     Ok(snap) => {
                         repo.load_error = None;
-                        if snap.state != RepoState::Normal && repo.commit_msg.is_empty() {
-                            repo.commit_msg = snap.merge_msg.clone().unwrap_or_default();
+                        if snap.state != RepoState::Normal && repo.commit_draft_is_empty() {
+                            repo.set_commit_message(snap.merge_msg.as_deref().unwrap_or_default());
                         }
                         repo.snap = Some(Arc::from(snap));
                         self.after_snapshot();
@@ -458,12 +626,17 @@ impl MiniGitApp {
                             After::Refresh => {}
                             After::Committed => {
                                 if let Some(repo) = &mut self.repo {
-                                    repo.commit_msg.clear();
+                                    repo.clear_commit_message();
                                     repo.amend = false;
                                 }
                             }
                             After::Open(path) => {
                                 self.open(path);
+                                return;
+                            }
+                            After::RemoveRepository(path) => {
+                                self.forget_repository(&path);
+                                if self.repo.as_ref().is_some_and(|repo| repo.root == Path::new(&path)) { self.close_repo(); }
                                 return;
                             }
                             After::PushTag(remote, tag) => {
@@ -511,13 +684,11 @@ impl MiniGitApp {
                 };
                 match result {
                     Ok(detail) => {
-                        let first = detail.files.first().cloned();
+                        let selected = repo.selection.as_ref().filter(|s| matches!(s, Selection::CommitFile { hash: h, .. } if h == &hash));
+                        let file = selected.and_then(|s| detail.files.iter().find(|f| f.path == s.path())).or_else(|| detail.files.first()).cloned();
                         let parent = detail.parents.first().cloned();
                         repo.detail = Some(detail);
-                        let keep = matches!(&repo.selection, Some(Selection::CommitFile { hash: h, .. }) if *h == hash);
-                        if !keep && let Some(file) = first {
-                            self.select(Selection::CommitFile { hash, parent, file });
-                        }
+                        if let Some(file) = file { self.select(Selection::CommitFile { hash, parent, file }); }
                     }
                     Err(e) => self.show_error("Could not load commit", e),
                 }
@@ -547,6 +718,7 @@ impl MiniGitApp {
         let Some(repo) = &self.repo else { return };
         let Some(snap) = &repo.snap else { return };
         if repo.view == View::History {
+            if snap.history_scope != repo.history_scope(self.settings.history_all) { return; }
             let target = repo
                 .selected_commit
                 .clone()
@@ -565,6 +737,7 @@ impl MiniGitApp {
             return;
         }
         let exists = |sel: &Selection| match sel {
+            Selection::Unchanged(p) => self.settings.files.show_unchanged && snap.unchanged.contains(p),
             Selection::Unstaged(p) => snap.files.iter().any(|f| f.path == *p && f.unstaged()),
             Selection::Staged(p) => snap.files.iter().any(|f| f.path == *p && f.staged()),
             Selection::Conflict(p) => snap.files.iter().any(|f| f.path == *p && f.kind == Kind::Conflict),
@@ -572,7 +745,11 @@ impl MiniGitApp {
         };
         let next = match &repo.selection {
             Some(sel) if exists(sel) => Some(sel.clone()),
-            _ => first_change(snap),
+            Some(sel) => snap.files.iter().find(|f| f.path == sel.path()).map(Selection::for_file)
+                .or_else(|| (self.settings.files.show_unchanged && snap.unchanged.iter().any(|p| p == sel.path()))
+                    .then(|| Selection::Unchanged(sel.path().to_owned())))
+                .or_else(|| first_change(snap)),
+            None => first_change(snap),
         };
         match next {
             Some(sel) => self.select(sel),
@@ -588,6 +765,7 @@ impl MiniGitApp {
         let Some(repo) = &mut self.repo else { return };
         let Some(snap) = &repo.snap else { return };
         let (old, new) = match &sel {
+            Selection::Unchanged(path) => (Source::Worktree(path.clone()), Source::Worktree(path.clone())),
             Selection::Unstaged(path) => {
                 let untracked = snap.files.iter().any(|f| f.path == *path && f.kind == Kind::Untracked);
                 let old = if untracked { Source::Empty } else { Source::Index(0, path.clone()) };
@@ -623,7 +801,7 @@ impl MiniGitApp {
         self.worker.background(move || {
             let result = (|| {
                 let old_bytes = old.read(&git, &root)?;
-                let new_bytes = new.read(&git, &root)?;
+                let new_bytes = if old == new { old_bytes.clone() } else { new.read(&git, &root)? };
                 Ok(DiffData {
                     old: TextDoc::from_bytes(&old_bytes),
                     new: TextDoc::from_bytes(&new_bytes),
@@ -644,7 +822,9 @@ impl MiniGitApp {
         repo.selected_commit = Some(hash.clone());
         repo.detail = None;
         repo.diff = None;
-        repo.selection = None;
+        if !matches!(&repo.selection, Some(Selection::CommitFile { hash: selected, .. }) if selected == &hash) {
+            repo.selection = None;
+        }
         let (git, root) = (self.git.clone(), repo.root.clone());
         self.worker.background(move || Done::Commit { result: repo::commit_detail(&git, &root, &hash), hash });
     }
@@ -682,13 +862,14 @@ impl MiniGitApp {
             Intent::Commit { stage_all } => self.commit(stage_all),
             Intent::ContinueOp => {
                 let Some(snap) = snap else { return };
-                let message = self.repo.as_ref().map(|r| r.commit_msg.clone()).unwrap_or_default();
+                let message = self.repo.as_ref().map(Repo::commit_message).unwrap_or_default();
+                let has_subject = self.repo.as_ref().is_some_and(|r| !r.commit_subject.trim().is_empty());
                 if snap.conflicts().next().is_some() {
                     self.notify_error("Resolve all conflicts first.");
                     return;
                 }
-                if snap.state == RepoState::Merging && message.trim().is_empty() {
-                    self.notify_error("Enter a commit message.");
+                if snap.state == RepoState::Merging && !has_subject {
+                    self.notify_error("Enter a commit subject.");
                     return;
                 }
                 let state = snap.state;
@@ -711,10 +892,10 @@ impl MiniGitApp {
             }
             Intent::LoadAmendMessage => {
                 let Some(repo) = &mut self.repo else { return };
-                if repo.commit_msg.trim().is_empty()
+                if repo.commit_draft_is_empty()
                     && let Ok(msg) = self.git.cmd(&repo.root).args(["log", "-1", "--format=%B"]).quiet().text()
                 {
-                    repo.commit_msg = msg.trim().to_owned();
+                    repo.set_commit_message(&msg);
                 }
             }
             Intent::Fetch => self.run("Fetch", After::Refresh, repo::fetch),
@@ -847,6 +1028,20 @@ impl MiniGitApp {
                 Intent::Confirmed(Box::new(Intent::RemoveRemote(name))),
             ),
             Intent::SelectCommit(hash) => self.select_commit(hash),
+            Intent::ShowHistoryRef(reference) => {
+                if reference.is_some() { self.settings.history_all = false; }
+                if let Some(repo) = &mut self.repo {
+                    repo.history_ref = reference;
+                    repo.view = View::History;
+                    repo.selected_commit = None;
+                    repo.selection = None;
+                    repo.diff = None;
+                    repo.diff_error = None;
+                    repo.detail = None;
+                    repo.diff_generation += 1;
+                    self.refresh();
+                }
+            }
             Intent::ShowView(view) => {
                 if let Some(repo) = &mut self.repo
                     && repo.view != view
@@ -878,8 +1073,14 @@ impl MiniGitApp {
                 })
             }
             Intent::PickOpen => self.pick(PickPurpose::Open),
+            Intent::PickProject => self.pick(PickPurpose::Project),
+            Intent::AddProject(path) => self.add_project(path),
             Intent::PickInit => self.pick(PickPurpose::Init),
             Intent::RemoveRecent(path) => self.settings.recent.retain(|r| *r != path),
+            Intent::Bookmark(path) => self.save_project(path, false),
+            Intent::RemoveBookmark(path) | Intent::RemoveRepository { path, .. } => {
+                self.dialog = Some(Dialog::RemoveRepository { path });
+            }
             Intent::Reveal(path) => {
                 if let Some(repo) = &self.repo {
                     let target = path.map_or_else(|| repo.root.clone(), |p| repo.root.join(p));
@@ -899,6 +1100,15 @@ impl MiniGitApp {
 
     fn confirmed(&mut self, intent: Intent, snap: Option<Arc<Snapshot>>) {
         match intent {
+            Intent::RemoveRepository { path, trash: false } => self.forget_repository(&path),
+            Intent::RemoveRepository { path, trash: true } => {
+                let git = self.git.clone();
+                self.worker.serial("Moving repository to Trash…", move || Done::Op {
+                    label: "Move repository to Trash".into(),
+                    result: move_repository_to_trash(&git, Path::new(&path)),
+                    after: After::RemoveRepository(path),
+                });
+            }
             Intent::Discard(file) => self.run("Discard", After::Refresh, move |g, r| repo::discard(g, r, &file)),
             Intent::AbortOp => {
                 let Some(state) = snap.map(|s| s.state) else { return };
@@ -985,9 +1195,9 @@ impl MiniGitApp {
     fn commit(&mut self, stage_all: bool) {
         let Some(repo) = &self.repo else { return };
         let Some(snap) = &repo.snap else { return };
-        let message = repo.commit_msg.trim().to_owned();
-        if message.is_empty() {
-            self.notify_error("Enter a commit message.");
+        let message = repo.commit_message();
+        if repo.commit_subject.trim().is_empty() {
+            self.notify_error("Enter a commit subject.");
             return;
         }
         let amend = repo.amend;
@@ -1012,7 +1222,7 @@ impl MiniGitApp {
         let (git, root) = (self.git.clone(), repo.root.clone());
         if self.settings.diff_tool == Tool::GitConfig {
             let args: Vec<String> = match &sel {
-                Selection::Unstaged(p) | Selection::Conflict(p) => vec!["--".into(), p.clone()],
+                Selection::Unchanged(p) | Selection::Unstaged(p) | Selection::Conflict(p) => vec!["--".into(), p.clone()],
                 Selection::Staged(p) => vec!["--cached".into(), "--".into(), p.clone()],
                 Selection::CommitFile { hash, parent, file } => {
                     let mut a = Vec::new();
@@ -1048,6 +1258,7 @@ impl MiniGitApp {
                     tools::temp_file(&path, tag, &bytes).map_err(|e| e.to_string())
                 };
                 let (old, new) = match &sel {
+                    Selection::Unchanged(p) => (Source::Worktree(p.clone()), Source::Worktree(p.clone())),
                     Selection::Unstaged(p) => (
                         if untracked { Source::Empty } else { Source::Index(0, p.clone()) },
                         Source::Worktree(p.clone()),
@@ -1108,6 +1319,7 @@ impl MiniGitApp {
         }
         let title = match purpose {
             PickPurpose::Open => "Open Repository",
+            PickPurpose::Project => "Add Git Repository",
             PickPurpose::Init => "Choose a Folder for the New Repository",
             PickPurpose::CloneParent => "Choose Where to Clone",
         };
@@ -1135,6 +1347,7 @@ impl MiniGitApp {
         let Some(path) = path else { return };
         match purpose {
             PickPurpose::Open => self.open(path),
+            PickPurpose::Project => self.add_project(path),
             PickPurpose::Init => {
                 if repo::discover(&self.git, &path).is_ok_and(|root| root == path) {
                     self.open(path);
@@ -1170,11 +1383,20 @@ impl MiniGitApp {
                 None
             }
             Action::Quit => {
+                self.checkpoint_session();
+                if let Some(session) = &self.session && let Err(e) = session.quit() {
+                    self.notify_error(&format!("Could not save session: {e}"));
+                    return;
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 None
             }
             Action::NewWindow => {
-                new_window();
+                self.checkpoint_session();
+                if let Some(session) = &self.session && let Err(e) = session.save_settings(&self.settings) {
+                    log::warn!("Could not save preferences: {e}");
+                }
+                if let Err(e) = spawn_window(None) { self.notify_error(&format!("Could not open a new window: {e}")); }
                 None
             }
             Action::OpenRepo => Some(Intent::PickOpen),
@@ -1220,7 +1442,7 @@ impl MiniGitApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let mut out = Vec::new();
-        // Cmd+Enter commits even while the message box has focus.
+        // Cmd+Enter commits even while either commit field has focus.
         let commit = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
         if commit && self.repo.as_ref().is_some_and(|r| r.view == View::Changes) && self.dialog.is_none() {
             let stage_all = self
@@ -1283,7 +1505,6 @@ impl MiniGitApp {
         let frame = egui::Frame::new().fill(pal.toolbar).inner_margin(Margin::symmetric(10, 7));
         egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
-                self.repo_menu(ui, intents);
                 if let Some(snap) = self.repo.as_ref().and_then(|r| r.snap.clone()) {
                     self.repo_buttons(ui, &snap, intents);
                 }
@@ -1296,10 +1517,8 @@ impl MiniGitApp {
     }
 
     fn repo_buttons(&mut self, ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
-        let pal = theme::palette(ui.ctx());
         {
             {
-                ui.label(RichText::new("›").color(pal.text_dim));
                 branch_menu(ui, snap, intents);
                 ui.add_space(8.0);
                 let busy = self.worker.pending() > 0;
@@ -1374,46 +1593,12 @@ impl MiniGitApp {
                 {
                     intents.push(Intent::NewTag { target: None });
                 }
-            }
-        }
-    }
-
-    fn repo_menu(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        let title = self.repo.as_ref().map_or_else(|| "MiniGit".to_owned(), |r| r.name.clone());
-        ui.menu_button(RichText::new(format!("{title} ▾")).strong(), |ui| {
-            ui.set_min_width(260.0);
-            if ui.button("Open Repository…").clicked() {
-                intents.push(Intent::PickOpen);
-            }
-            if ui.button("Clone Repository…").clicked() {
-                intents.push(Intent::CloneDialog);
-            }
-            if ui.button("New Repository…").clicked() {
-                intents.push(Intent::PickInit);
-            }
-            let current = self.repo.as_ref().map(|r| r.root.to_string_lossy().into_owned());
-            let recent: Vec<String> = self.settings.recent.iter().filter(|r| Some(*r) != current.as_ref()).cloned().collect();
-            if !recent.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Recent").small());
-                for path in recent.into_iter().take(8) {
-                    let name = Path::new(&path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-                    if ui.button(&name).on_hover_text(&path).clicked() {
-                        intents.push(Intent::Open(PathBuf::from(&path)));
-                    }
-                }
-            }
-            if self.repo.is_some() {
-                ui.separator();
-                if ui.button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }).clicked() {
+                let label = if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" };
+                if widgets::folder_button(ui, label).on_hover_text(format!("{label}  ({}{}R)", cmd(), shift())).clicked() {
                     intents.push(Intent::Reveal(None));
                 }
-                if ui.button("Close Repository").clicked() {
-                    self.close_repo();
-                    ui.close();
-                }
             }
-        });
+        }
     }
 
     /// Settings, About and update entries; the native menu has them on macOS too.
@@ -1436,6 +1621,14 @@ impl MiniGitApp {
                 ui.separator();
                 if ui.button("New Window").clicked() {
                     action = Some(Action::NewWindow);
+                }
+                for (label, a) in [
+                    ("Open Repository…", Action::OpenRepo),
+                    ("Clone Repository…", Action::CloneRepo),
+                    ("New Repository…", Action::InitRepo),
+                    ("Close Repository", Action::CloseRepo),
+                ] {
+                    if ui.button(label).clicked() { action = Some(a); }
                 }
                 if ui.button("Quit").clicked() {
                     action = Some(Action::Quit);
@@ -1595,20 +1788,25 @@ impl MiniGitApp {
             return;
         }
         let snap = repo.snap.clone().unwrap();
+        let history_ref = match repo.history_scope(self.settings.history_all) {
+            HistoryScope::Head => snap.current_branch().map(|name| format!("refs/heads/{name}")),
+            HistoryScope::All => None,
+            HistoryScope::Reference(reference) => Some(reference),
+        };
         egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(230.0)
             .size_range(170.0..=420.0)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(8, 8)))
-            .show(ui, |ui| crate::ui::sidebar::ui(ui, &snap, repo.view, intents));
+            .show(ui, |ui| crate::ui::sidebar::ui(ui, &snap, repo.view, &repo.root, history_ref.as_deref(), intents));
         let tools = ToolAvailability {
             diff: self.settings.diff_tool != Tool::None,
             merge: self.settings.merge_tool != Tool::None,
         };
         match repo.view {
-            View::Changes => crate::ui::changes::ui(ui, repo, &mut self.settings.diff, tools, intents),
+            View::Changes => crate::ui::changes::ui(ui, repo, &mut self.settings.diff, &mut self.settings.files, tools, intents),
             View::History => {
-                crate::ui::history::ui(ui, repo, &mut self.settings.diff, &mut self.settings.history_all, tools, intents)
+                crate::ui::history::ui(ui, repo, &mut self.settings, tools, intents)
             }
         }
     }
@@ -1739,7 +1937,7 @@ impl MiniGitApp {
                 Some(b) => format!("{} — {b} — MiniGit", r.name),
                 None => format!("{} — MiniGit", r.name),
             },
-            None => "MiniGit".into(),
+            None => "Repositories — MiniGit".into(),
         }
     }
 }
@@ -1806,35 +2004,77 @@ fn reveal(path: &Path) {
     }
 }
 
-fn new_window() {
+fn discover_project(git: &Git, path: &Path) -> Result<PathBuf, GitError> {
+    if !path.is_dir() { return Err(GitError::new("Drop a Git repository folder to add it to the list.")); }
+    repo::discover(git, path)
+}
+
+/// Verify the saved entry still names the repository root, never a parent or symlink.
+fn repository_trash_path(git: &Git, path: &Path) -> Result<PathBuf, GitError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| GitError::new(format!("{}: {e}", path.display())))?;
+    if !metadata.is_dir() { return Err(GitError::new("The repository folder is missing or is a symbolic link.")); }
+    let folder = std::fs::canonicalize(path).map_err(|e| GitError::new(e.to_string()))?;
+    let root = std::fs::canonicalize(repo::discover(git, path)?).map_err(|e| GitError::new(e.to_string()))?;
+    if folder != root { return Err(GitError::new("The saved folder is not the root of a Git repository.")); }
+    Ok(folder)
+}
+
+fn move_repository_to_trash(git: &Git, path: &Path) -> Result<String, GitError> {
+    let folder = repository_trash_path(git, path)?;
+    trash::delete(&folder).map_err(|e| GitError::new(format!("Could not move {} to Trash: {e}", folder.display())))?;
+    Ok("Repository moved to Trash.".into())
+}
+
+pub fn spawn_window(restore: Option<&str>) -> std::io::Result<()> {
+    let args: Vec<&str> = match restore { Some(id) => vec!["--restore-window", id], None => vec!["--repositories"] };
     #[cfg(target_os = "macos")]
     if let Some(bundle) = crate::update::bundle_path() {
-        let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn();
-        return;
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg("-n");
+        if let Some(profile) = std::env::var_os("MINIGIT_STORAGE_PATH") {
+            let mut env = std::ffi::OsString::from("MINIGIT_STORAGE_PATH=");
+            env.push(profile);
+            command.arg("--env").arg(env);
+        }
+        command.arg(bundle).arg("--args").args(&args).spawn()?;
+        return Ok(());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
-    }
+    std::process::Command::new(std::env::current_exe()?).args(&args).spawn()?;
+    Ok(())
 }
 
 impl eframe::App for MiniGitApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for done in self.worker.poll() { self.handle_done(done); }
+        for action in platform::take_actions() { self.action(action, ctx); }
+        if self.session.is_some() {
+            // Logic runs even when a window is minimized or fully covered.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            if self.session_poll.elapsed() >= std::time::Duration::from_millis(250) {
+                self.session_poll = std::time::Instant::now();
+                if self.session.as_ref().is_some_and(|s| s.quitting().unwrap_or(false)) {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        self.checkpoint_session();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        for done in self.worker.poll() {
-            self.handle_done(done);
-        }
+        let previous_files = self.settings.files.clone();
         self.poll_picker();
         for path in platform::take_opened() {
             self.open(path);
         }
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if let Some(path) = dropped.into_iter().next() {
+        if self.repo.is_none() {
+            for path in dropped.into_iter().rev() { self.apply(Intent::AddProject(path)); }
+        } else if let Some(path) = dropped.into_iter().next() {
             self.open(path);
         }
-        let mut actions = platform::take_actions();
-        actions.extend(self.shortcuts(&ctx));
-        for action in actions {
+        for action in self.shortcuts(&ctx) {
             self.action(action, &ctx);
         }
         if self.settings.auto_update {
@@ -1843,8 +2083,9 @@ impl eframe::App for MiniGitApp {
 
         // Pick up changes made outside MiniGit when the window regains focus.
         let focused = ctx.input(|i| i.focused);
-        if focused && !self.focused && self.worker.pending() == 0 {
-            self.refresh();
+        if focused && !self.focused {
+            self.sync_projects();
+            if self.worker.pending() == 0 { self.refresh(); }
         }
         self.focused = focused;
 
@@ -1857,16 +2098,20 @@ impl eframe::App for MiniGitApp {
         if self.repo.is_some() {
             self.repo_ui(ui, &mut intents);
         } else {
-            let pal = theme::palette(&ctx);
-            egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(pal.bg)).show(ui, |ui| {
-                crate::ui::welcome::ui(ui, &self.settings.recent, self.git_missing.as_deref(), &mut intents);
-            });
+            crate::ui::welcome::ui(ui, &self.settings.recent, &self.settings.projects, self.git_missing.as_deref(), &mut intents);
         }
         self.dialogs(&ctx, &mut intents);
         for intent in intents {
             self.apply(intent);
         }
 
+        if previous_files != self.settings.files
+            && let Some(session) = &self.session
+            && let Err(e) = session.defaults_changed(&previous_files, &self.settings.files)
+        {
+            log::error!("Could not save file view defaults: {e}");
+        }
+        self.checkpoint_session();
         if let Some(bundle) = self.restart.take() {
             crate::update::relaunch(&bundle);
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1879,7 +2124,21 @@ impl eframe::App for MiniGitApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.sync_projects();
+        self.checkpoint_session();
+        if let Some(session) = &self.session && let Err(e) = session.save_settings(&self.settings) {
+            log::warn!("Could not save preferences: {e}");
+        }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration { std::time::Duration::from_secs(2) }
+
+    fn on_exit(&mut self) {
+        self.checkpoint_session();
+        if let Some(session) = &self.session && let Err(e) = session.finish() {
+            log::error!("Could not finish window session: {e}");
+        }
     }
 }
 
@@ -1900,4 +2159,357 @@ fn install_fonts(ctx: &egui::Context) {
         add("sf-mono", "/System/Library/Fonts/SFNSMono.ttf", egui::FontFamily::Monospace);
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overview() -> MiniGitApp {
+        let ctx = egui::Context::default();
+        MiniGitApp {
+            settings: Settings::default(), projects: None, session: None, session_poll: std::time::Instant::now(), git: Git::new("", None, None),
+            worker: Worker::new(ctx.clone()), askpass: None, repo: None, dialog: None,
+            prompt: None, prefs: None, about_open: false, shortcuts_open: false,
+            updater: Updater::new(), manual_check: false, restart: None, status: None,
+            picker: None, focused: true, git_missing: None, title: String::new(), ctx,
+        }
+    }
+
+    fn finish_commit_jobs(app: &mut MiniGitApp, done: impl Fn(&MiniGitApp) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            for result in app.worker.poll() { app.handle_done(result); }
+            if done(app) && app.worker.pending() == 0 && app.repo.as_ref().is_none_or(|r| !r.refreshing) { break; }
+            assert!(std::time::Instant::now() < deadline, "commit jobs did not finish: {:?}", app.status);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn commit_fields_split_messages_and_preserve_description_paragraphs() {
+        let mut repo = Repo::new(PathBuf::from("/unused"));
+        repo.set_commit_message("Subject\r\n\r\nFirst paragraph.\r\n\r\n    Indented detail.\r\n");
+        assert_eq!(repo.commit_subject, "Subject");
+        assert_eq!(repo.commit_description, "First paragraph.\n\n    Indented detail.");
+        assert_eq!(repo.commit_message(), "Subject\n\nFirst paragraph.\n\n    Indented detail.");
+        repo.set_commit_message("Subject only\n");
+        assert!(repo.commit_description.is_empty());
+        assert_eq!(repo.commit_message(), "Subject only");
+        repo.commit_description = " \n\n".into();
+        assert_eq!(repo.commit_message(), "Subject only");
+        repo.clear_commit_message();
+        assert!(repo.commit_draft_is_empty());
+    }
+
+    #[test]
+    fn commit_and_amend_use_both_fields_and_preserve_a_failed_draft() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-commit-fields-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+            app.git.cmd(&root).args(["config", key, value]).run().unwrap();
+        }
+        app.git.cmd(&root).args(["config", "core.hooksPath"]).arg(root.join(".git/hooks")).run().unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        repo::stage_all(&app.git, &root).unwrap();
+        let mut repository = Repo::new(root.clone());
+        repository.snap = Some(Arc::new(repo::snapshot(&app.git, &root, false, 10).unwrap()));
+        repository.commit_description = "A description without a subject".into();
+        app.repo = Some(repository);
+        app.commit(false);
+        assert_eq!(app.worker.pending(), 0);
+        assert_eq!(app.repo.as_ref().unwrap().commit_description, "A description without a subject");
+        {
+            let repo = app.repo.as_mut().unwrap();
+            repo.commit_subject = "Add notes".into();
+            repo.commit_description = "Explain the change.\n\nKeep this second paragraph.".into();
+        }
+        app.commit(false);
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().commit_draft_is_empty());
+        let message = app.git.cmd(&root).args(["log", "-1", "--format=%B"]).quiet().text().unwrap();
+        assert_eq!(message.trim_end_matches('\n'), "Add notes\n\nExplain the change.\n\nKeep this second paragraph.");
+        app.repo.as_mut().unwrap().amend = true;
+        app.apply(Intent::LoadAmendMessage);
+        assert_eq!(app.repo.as_ref().unwrap().commit_subject, "Add notes");
+        assert_eq!(app.repo.as_ref().unwrap().commit_description, "Explain the change.\n\nKeep this second paragraph.");
+        app.repo.as_mut().unwrap().commit_subject = "Refine notes".into();
+        app.repo.as_mut().unwrap().commit_description = "An amended description.".into();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let hooks = root.join(".git/hooks-test");
+            std::fs::create_dir(&hooks).unwrap();
+            let hook = hooks.join("pre-commit");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            app.git.cmd(&root).args(["config", "core.hooksPath"]).arg(&hooks).run().unwrap();
+            app.commit(false);
+            finish_commit_jobs(&mut app, |app| matches!(app.dialog, Some(Dialog::Error { .. })));
+            assert_eq!(app.repo.as_ref().unwrap().commit_subject, "Refine notes");
+            assert_eq!(app.repo.as_ref().unwrap().commit_description, "An amended description.");
+            app.git.cmd(&root).args(["config", "core.hooksPath"]).arg(root.join(".git/hooks")).run().unwrap();
+            app.dialog = None;
+        }
+        app.commit(false);
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().commit_draft_is_empty());
+        let message = app.git.cmd(&root).args(["log", "-1", "--format=%B"]).quiet().text().unwrap();
+        assert_eq!(message.trim_end_matches('\n'), "Refine notes\n\nAn amended description.");
+        assert!(!app.repo.as_ref().unwrap().amend);
+        assert_eq!(app.git.cmd(&root).args(["rev-list", "--count", "HEAD"]).quiet().text().unwrap().trim(), "1");
+        app.repo.as_mut().unwrap().commit_description = "Keep my partial draft".into();
+        app.apply(Intent::LoadAmendMessage);
+        assert!(app.repo.as_ref().unwrap().commit_subject.is_empty());
+        assert_eq!(app.repo.as_ref().unwrap().commit_description, "Keep my partial draft");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn merge_prefill_splits_both_fields_and_requires_a_subject() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-merge-fields-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        let mut snap = repo::snapshot(&app.git, &root, false, 10).unwrap();
+        snap.state = RepoState::Merging;
+        snap.merge_msg = Some("Merge feature\n\nExplain the merge.\n".into());
+        app.repo = Some(Repo::new(root.clone()));
+        app.handle_done(Done::Snapshot { root: root.clone(), result: Ok(Box::new(snap.clone())) });
+        assert_eq!(app.repo.as_ref().unwrap().commit_subject, "Merge feature");
+        assert_eq!(app.repo.as_ref().unwrap().commit_description, "Explain the merge.");
+        app.repo.as_mut().unwrap().commit_subject.clear();
+        app.repo.as_mut().unwrap().commit_description = "My unfinished description".into();
+        app.handle_done(Done::Snapshot { root, result: Ok(Box::new(snap)) });
+        assert!(app.repo.as_ref().unwrap().commit_subject.is_empty());
+        assert_eq!(app.repo.as_ref().unwrap().commit_description, "My unfinished description");
+        app.apply(Intent::ContinueOp);
+        assert_eq!(app.worker.pending(), 0);
+        assert!(app.status.as_ref().unwrap().0.contains("subject"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn restored_history_and_commit_drafts_survive_the_first_snapshot() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-restore-draft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        app.git.cmd(&base).args(["config", "user.name", "Session Test"]).run().unwrap();
+        app.git.cmd(&base).args(["config", "user.email", "session@example.com"]).run().unwrap();
+        app.git.cmd(&base).args(["config", "commit.gpgsign", "false"]).run().unwrap();
+        app.git.cmd(&base).args(["config", "core.hooksPath"]).arg(base.join(".git/hooks")).run().unwrap();
+        for name in ["a.txt", "z.txt"] { std::fs::write(base.join(name), name).unwrap(); }
+        repo::stage_all(&app.git, &base).unwrap();
+        repo::commit(&app.git, &base, "Initial", false).unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        let hash = app.git.cmd(&root).args(["rev-parse", "HEAD"]).text().unwrap().trim().to_owned();
+        app.restore_repository(crate::session::Repository {
+            root: root.clone(), subject: "Unfinished subject".into(), description: "First paragraph.\n\nDetails.".into(),
+            amend: true, view: View::History, history_ref: Some("HEAD".into()), history_filter: "Initial".into(),
+            selected_commit: Some(hash.clone()), selection: Some(Selection::CommitFile {
+                hash: hash.clone(), parent: None, file: ChangedFile { status: 'A', path: "z.txt".into(), orig: None },
+            }),
+        });
+        app.refresh();
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().diff.is_some());
+        let repo = app.repo.as_ref().unwrap();
+        assert_eq!(repo.commit_subject, "Unfinished subject");
+        assert_eq!(repo.commit_description, "First paragraph.\n\nDetails.");
+        assert!(repo.amend);
+        assert_eq!(repo.selected_commit.as_deref(), Some(hash.as_str()));
+        assert_eq!(repo.selection.as_ref().unwrap().path(), "z.txt");
+        assert_eq!(repo.diff.as_ref().unwrap().path, "z.txt");
+        let saved = app.window_session().repository.unwrap();
+        // An unavailable folder still opens an error view that retains the complete draft.
+        std::fs::remove_dir_all(base).unwrap();
+        app.restore_repository(saved.clone());
+        app.refresh();
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().load_error.is_some());
+        assert_eq!(app.window_session().repository.unwrap(), saved);
+    }
+
+    #[test]
+    fn adding_git_folders_updates_overview_without_opening_or_initializing() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-overview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git_folder = base.join("project");
+        let ordinary_folder = base.join("ordinary");
+        repo::init(&app.git, &git_folder).unwrap();
+        std::fs::create_dir_all(&ordinary_folder).unwrap();
+        app.settings.bookmark("/older-project".into());
+        app.apply(Intent::AddProject(git_folder.clone()));
+        assert!(app.repo.is_none());
+        let discovered = repo::discover(&app.git, &git_folder).unwrap().to_string_lossy().into_owned();
+        assert_eq!(app.settings.projects, [discovered.clone(), "/older-project".into()]);
+        app.apply(Intent::AddProject(git_folder));
+        assert_eq!(app.settings.projects.len(), 2);
+        app.apply(Intent::AddProject(ordinary_folder.clone()));
+        assert!(app.repo.is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Error { .. })));
+        assert!(!ordinary_folder.join(".git").exists());
+        assert_eq!(app.settings.projects[0], discovered);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn staging_refresh_keeps_the_selected_path_when_its_diff_side_changes() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-staging-selection-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        std::fs::write(base.join("a.txt"), "another file").unwrap();
+        std::fs::write(base.join("z.txt"), "selected file").unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        let mut repository = Repo::new(root.clone());
+        repository.selection = Some(Selection::Unstaged("z.txt".into()));
+        app.repo = Some(repository);
+        for staged in [true, false] {
+            if staged { repo::stage(&app.git, &root, &["z.txt".into()]).unwrap(); }
+            else { repo::unstage(&app.git, &root, &["z.txt".into()], true).unwrap(); }
+            app.repo.as_mut().unwrap().snap = Some(Arc::new(repo::snapshot(&app.git, &root, false, 10).unwrap()));
+            app.after_snapshot();
+            let expected = if staged { Selection::Staged("z.txt".into()) } else { Selection::Unstaged("z.txt".into()) };
+            assert_eq!(app.repo.as_ref().unwrap().selection, Some(expected));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.repo.as_ref().unwrap().diff.is_none() {
+                for result in app.worker.poll() { app.handle_done(result); }
+                assert!(std::time::Instant::now() < deadline, "diff did not load");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn changing_history_ref_rejects_a_snapshot_for_the_previous_scope() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-history-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        let old = repo::snapshot(&app.git, &root, false, 10).unwrap();
+        let checked_out = old.head.branch.clone();
+        let mut repository = Repo::new(root.clone());
+        repository.snap = Some(Arc::new(old.clone()));
+        repository.history_ref = Some("refs/tags/release".into());
+        repository.view = View::History;
+        app.repo = Some(repository);
+        app.handle_done(Done::Snapshot { root, result: Ok(Box::new(old)) });
+        assert_eq!(app.repo.as_ref().unwrap().snap.as_ref().unwrap().history_scope, HistoryScope::Head);
+        let wanted = HistoryScope::Reference("refs/tags/release".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            for result in app.worker.poll() { app.handle_done(result); }
+            let repository = app.repo.as_ref().unwrap();
+            if !repository.refreshing && repository.snap.as_ref().unwrap().history_scope == wanted { break; }
+            assert!(std::time::Instant::now() < deadline, "new scope did not load");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.repo.as_ref().unwrap().snap.as_ref().unwrap().head.branch, checked_out);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn repository_removal_requires_a_choice_and_list_removal_keeps_files() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-remove-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        repo::init(&app.git, &base).unwrap();
+        std::fs::write(base.join("notes.txt"), "uncommitted work").unwrap();
+        let path = repo::discover(&app.git, &base).unwrap().to_string_lossy().into_owned();
+        app.settings.bookmark(path.clone());
+        app.settings.add_recent(Path::new(&path));
+        app.apply(Intent::RemoveBookmark(path.clone()));
+        assert!(matches!(&app.dialog, Some(Dialog::RemoveRepository { path: shown }) if shown == &path));
+        assert!(app.settings.projects.contains(&path));
+        assert!(base.join("notes.txt").exists());
+        app.dialog = None; // Cancel leaves the list and disk alone.
+        app.apply(Intent::RemoveRepository { path: path.clone(), trash: true });
+        assert!(matches!(&app.dialog, Some(Dialog::RemoveRepository { .. })));
+        assert_eq!(app.worker.pending(), 0); // Even a trash intent needs the dialog choice.
+        app.apply(Intent::Confirmed(Box::new(Intent::RemoveRepository { path, trash: false })));
+        assert!(app.settings.projects.is_empty());
+        assert!(app.settings.recent.is_empty());
+        assert!(app.settings.last_repo.is_none());
+        assert_eq!(std::fs::read_to_string(base.join("notes.txt")).unwrap(), "uncommitted work");
+        assert!(base.join(".git").is_dir());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn repository_trash_failure_preserves_the_saved_entry() {
+        let mut app = overview();
+        let path = "/repository-to-trash".to_owned();
+        app.settings.bookmark(path.clone());
+        app.handle_done(Done::Op { label: "Move repository to Trash".into(),
+            result: Err(GitError::new("Trash unavailable")), after: After::RemoveRepository(path.clone()) });
+        assert!(app.settings.projects.contains(&path));
+        assert!(matches!(&app.dialog, Some(Dialog::Error { .. })));
+        app.handle_done(Done::Op { label: "Move repository to Trash".into(),
+            result: Ok("Moved to Trash".into()), after: After::RemoveRepository(path) });
+        assert!(app.settings.projects.is_empty());
+    }
+
+    #[test]
+    fn trash_validation_accepts_only_the_actual_repository_folder() {
+        let git = Git::new("", None, None);
+        let base = std::env::temp_dir().join(format!("minigit-trash-validation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repository");
+        repo::init(&git, &root).unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(repository_trash_path(&git, &root).unwrap(), std::fs::canonicalize(&root).unwrap());
+        assert!(repository_trash_path(&git, &nested).is_err());
+        assert!(repository_trash_path(&git, &base).is_err());
+        assert!(repository_trash_path(&git, &base.join("missing")).is_err());
+        #[cfg(unix)] {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(repository_trash_path(&git, &link).is_err());
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage(Option<String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, _: &str) -> Option<String> { self.0.clone() }
+        fn set_string(&mut self, _: &str, value: String) { self.0 = Some(value); }
+        fn remove_string(&mut self, _: &str) { self.0 = None; }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn project_bookmarks_survive_preferences_and_recent_eviction() {
+        let mut settings = Settings::default();
+        settings.files.tree = true;
+        settings.files.show_unchanged = true;
+        settings.bookmark("/projects/first".into());
+        settings.bookmark("/projects/second".into());
+        settings.bookmark("/projects/first".into());
+        for n in 0..20 {
+            settings.add_recent(std::path::Path::new(&format!("/recent/{n}")));
+        }
+        let mut storage = MemoryStorage::default();
+        eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
+        let loaded: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert_eq!(loaded.projects, ["/projects/first", "/projects/second"]);
+        assert_eq!(loaded.recent.len(), 12);
+        assert_eq!(loaded.files, settings.files);
+    }
+
+    #[test]
+    fn older_preferences_default_to_no_bookmarks() {
+        let storage = MemoryStorage(Some("(recent: [\"/existing/repo\"], reopen_last: false)".into()));
+        let loaded: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert!(loaded.projects.is_empty());
+        assert_eq!(loaded.files, crate::ui::files::FileListSettings::default());
+        assert_eq!(loaded.recent, ["/existing/repo"]);
+        assert!(!loaded.reopen_last);
+    }
 }

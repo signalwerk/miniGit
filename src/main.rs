@@ -8,6 +8,8 @@ mod diff;
 mod git;
 mod highlight;
 mod platform;
+mod projects;
+mod session;
 mod text;
 mod theme;
 mod tools;
@@ -22,13 +24,19 @@ use clap::Parser;
 /// A small, native Git client.
 ///
 /// Examples:
-///   minigit                 open the last repository (or the start screen)
+///   minigit                 restore the previous window session
 ///   minigit path/to/repo    open a repository
+///   minigit --repositories  show the repository overview
 #[derive(Parser, Debug)]
 #[command(name = "minigit", version, verbatim_doc_comment)]
 struct Cli {
     /// A folder inside the repository to open.
     path: Option<PathBuf>,
+    /// Start at the repository overview instead of restoring the previous session.
+    #[arg(long, alias = "projects", conflicts_with = "path")]
+    repositories: bool,
+    #[arg(long, hide = true, conflicts_with_all = ["path", "repositories"])]
+    restore_window: Option<String>,
 }
 
 fn main() {
@@ -54,6 +62,21 @@ fn main() {
     #[cfg(target_os = "macos")]
     platform::macos::install_open_handler();
 
+    let session = match session::Session::start(cli.restore_window.as_deref(), open.is_some() || cli.repositories) {
+        Ok(session) => Some(session),
+        Err(e) => {
+            log::error!("Could not load window session: {e}");
+            if cli.restore_window.is_some() { return; }
+            None
+        }
+    };
+    if let Some(session) = &session {
+        for id in &session.children {
+            if let Err(e) = app::spawn_window(Some(id)) { log::error!("Could not restore window: {e}"); }
+        }
+    }
+    let persistence_path = session.as_ref().map(session::Session::native_profile)
+        .or_else(|| std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MiniGit")
@@ -67,10 +90,10 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport,
         // Screenshot automation uses an isolated profile.
-        persistence_path: std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from),
+        persistence_path,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("MiniGit", options, Box::new(|cc| Ok(Box::new(app::MiniGitApp::new(cc, open))))) {
+    if let Err(e) = eframe::run_native("MiniGit", options, Box::new(|cc| Ok(Box::new(app::MiniGitApp::new(cc, open, cli.repositories, session))))) {
         eprintln!("minigit: {e}");
         std::process::exit(2);
     }

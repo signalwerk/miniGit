@@ -3,6 +3,7 @@ pub mod code;
 pub mod dialogs;
 pub mod diff_view;
 pub mod history;
+pub mod files;
 pub mod sidebar;
 pub mod welcome;
 
@@ -164,6 +165,20 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> Respons
     .on_hover_text(tip)
 }
 
+/// A font-independent folder icon for revealing the repository on disk.
+pub fn folder_button(ui: &mut Ui, label: &str) -> Response {
+    let pal = crate::theme::palette(ui.ctx());
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y.max(24.0));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    if response.hovered() { ui.painter().rect_filled(rect, 4.0, pal.hover); }
+    let origin = rect.center() - egui::vec2(8.0, 6.0);
+    let points = [(0.0, 3.0), (0.0, 0.0), (6.0, 0.0), (8.0, 3.0), (16.0, 3.0), (16.0, 12.0), (0.0, 12.0)]
+        .map(|(x, y)| origin + egui::vec2(x, y)).to_vec();
+    ui.painter().add(egui::Shape::closed_line(points, Stroke::new(1.4, if response.hovered() { pal.accent } else { pal.text_dim })));
+    response
+}
+
 /// Platform specific name of the command key.
 pub fn cmd() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
@@ -186,6 +201,7 @@ pub fn status_color(pal: &Palette, code: char) -> Color32 {
         'D' => pal.del_fg,
         'R' | 'C' => pal.accent,
         'U' => pal.conflict,
+        ' ' => pal.text_dim,
         _ => pal.mod_fg,
     }
 }

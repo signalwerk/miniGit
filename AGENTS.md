@@ -34,6 +34,10 @@ User docs are in `README.md`; the landing page is in `site/`.
 - **Platforms:** macOS (universal, self-updating) and Linux x86_64 (tar.gz built on
   ubuntu-22.04, no self-update). Windows is unsupported (Unix socket askpass,
   `/bin/sh` tool commands). CI keeps Linux at zero clippy warnings.
+- **Menus:** no top-left repository menu. File actions live in the native macOS
+  File menu (Linux: app menu). A painted folder icon after Tag reveals the repository.
+- **Typography:** preserve the fonts’ natural letter spacing throughout the native
+  app and website; do not add letter-spacing or tracking overrides.
 - **License:** MIT.
 
 ## Commands
@@ -81,7 +85,38 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 
 - **egui 0.36 API**: `App::ui(&mut self, ui, frame)`, `egui::Panel::left/top(id).show(ui, …)`
   (`show_inside` is deprecated), `CentralPanel::no_frame()`, `egui::Modal`,
-  `DroppedFile::path()` is a method. Check the registry source when unsure.
+  `DroppedFile::path()` is a method. Hover overlays use `Ui::place`, not `put`
+  (which advances the layout cursor and shifts following rows). Check the registry source when unsure.
+- **File browsing:** `ui/files.rs` shares flat/tree rendering between Changes and
+  History; folder IDs are scoped by list and repository. File toggles are local to
+  each window; `session.rs` atomically merges only changed checkboxes into new-window
+  defaults, so stale saves/focus never reset them. `Snapshot.unchanged` is NUL-delimited `ls-files --cached` minus
+  all status paths; `Selection::Unchanged` reads the working tree without staging
+  actions. Diff views with no hunks keep all lines visible, even with Collapse on.
+- **Branch drag and drop:** sidebar branch rows use `Sense::click_and_drag` and a
+  repository-scoped `BranchDrag` payload. Only the current local branch accepts a
+  drop; it emits `Intent::Merge` to open the existing dialog before merging.
+- **Commit editor:** `Repo.commit_subject` and `commit_description` are separate
+  drafts. Compose as subject + blank line + optional description; a subject is required.
+  Amend/merge prefill splits Git messages into both fields only when the draft is empty.
+  Successful commit/continue clears both; validation or Git errors preserve them.
+- **Changes list:** one row per path, combining both status sides and optional unchanged
+  files. Checkboxes stage/unstage files and folders; mixed means stage the remainder.
+  Conflicts are excluded from checkbox actions. Status badges select the staged or
+  working-tree diff. Refresh preserves the selected path when its staging side changes.
+  File-list focus owns arrow navigation (visible rows only); Left/Right handle folders.
+  Space shares checkbox staging logic, ignores repeats, and is blocked by text edits,
+  popups and modals. Cancel egui's directional focus traversal when consuming arrows.
+- **History navigation:** click local/remote branches or tags to browse their scoped
+  history without checkout; no History sidebar row. `Repo.history_ref` stores a fully
+  qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale
+  scope results are discarded and refreshed. Double-click checkout and drag merging remain.
+  Ref parsers strip known prefixes, rather than Git's ambiguous `refname:short` names.
+- **Ref folders:** sidebar branches (including remote names) and tags split `/` into
+  collapsible folders through `ui/files.rs`. Labels show only the leaf; intents and
+  tooltips retain full names. Folder IDs are scoped by repository and ref section.
+- **History tag menus:** painted badges hit-test the initial right-click and retain
+  the exact tag name by commit while the pointer moves into the commit context menu.
 - **Glyphs:** verify a bundled font has a symbol before using it (⑂ rendered as
   tofu; ⎇ is in the emoji-icon font).
 - **Status codes:** untracked files show `?`, conflicts `U`. Unborn HEAD needs
@@ -93,8 +128,29 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Screenshot automation:** `MINIGIT_STORAGE_PATH` (isolated RON profile) and
   `MINIGIT_VIEW=history|preferences|clone`. Window IDs come from the Swift helper;
   capture with `screencapture -l`.
-- **Persisted settings:** `~/Library/Application Support/MiniGit/app.ron` on macOS,
-  written on a clean exit.
+- **Repositories / windows:** Cmd+N launches another process with `--repositories`
+  (`--projects` remains an alias), bypassing session restoration. The overview's left sidebar
+  owns the saved list; double-click opens in that window. Drops validate Git folders
+  and prepend the root without opening or initializing; repository-window drops open directly.
+- **Repository removal:** `Dialog::RemoveRepository` offers list-only or system Trash
+  via `Intent::Confirmed`. Trash runs serially, verifies the exact root, and forgets
+  the entry only on success (`After::RemoveRepository`). Use the `trash` crate; never
+  fall back to permanent deletion. List-only removal also clears the recent entry.
+- **Persisted settings:** eframe uses `storage_dir("minigit")/app.ron` (macOS:
+  `~/Library/Application Support/minigit/app.ron`). Repositories migrate from
+  `Settings.projects` to adjacent `projects.ron`; locked read/modify/atomic-replace
+  writes prevent separate windows losing edits. Reload on focus and before saving
+  the legacy settings mirror. `MINIGIT_STORAGE_PATH` uses a sibling `.projects.ron`.
+- **Session restoration:** `session.rs` maintains adjacent `app.session.ron` and
+  `app.windows/<id>.ron` native profiles (geometry and egui memory). Lifetime file
+  locks identify live windows without PID reuse. A normal launch with no live windows
+  claims the saved session once; hidden `--restore-window <id>` starts its peers.
+  Quit broadcasts to all windows and retains their entries; closing a window removes
+  only that entry. `App::logic` processes results and quit signals even when minimized.
+  Window records preserve repository, view/history/selection, file/diff options and
+  both commit fields + amend. Missing repositories retain their drafts with a load error.
+  `Settings.reopen_last` is the legacy key for the Restore open windows preference.
+
 
 ## Release & update pipeline
 

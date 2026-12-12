@@ -226,7 +226,7 @@ pub fn branches(raw: &str) -> Vec<Branch> {
                 return None;
             }
             Some(Branch {
-                name: f[1].to_owned(),
+                name: f[0].strip_prefix(if remote { "refs/remotes/" } else { "refs/heads/" }).unwrap_or(f[1]).to_owned(),
                 remote,
                 upstream: (!f[2].is_empty()).then(|| f[2].to_owned()),
                 track: f[3].to_owned(),
@@ -246,7 +246,7 @@ pub struct Tag {
     pub annotated: bool,
 }
 
-pub const TAG_FORMAT: &str = "--format=%(refname:short)%00%(objectname:short)%00%(objecttype)%00%(contents:subject)";
+pub const TAG_FORMAT: &str = "--format=%(refname:strip=2)%00%(objectname:short)%00%(objecttype)%00%(contents:subject)";
 
 pub fn tags(raw: &str) -> Vec<Tag> {
     raw.lines()
@@ -282,7 +282,7 @@ pub fn remotes(raw: &str) -> Vec<Remote> {
 }
 
 /// A file changed by a commit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChangedFile {
     pub status: char,
     pub path: String,
@@ -376,12 +376,13 @@ def\0de\0\0Bob\0b@x\x002026-01-01 09:00\x003 days ago\0\0Initial commit\x1e\n";
 
     #[test]
     fn parses_refs_and_tags() {
-        let raw = "refs/heads/main\0main\0origin/main\0ahead 1\0*\0abc\0Subject\n\
+        let raw = "refs/heads/main\0heads/main\0origin/main\0ahead 1\0*\0abc\0Subject\n\
 refs/remotes/origin/HEAD\0origin\0\0\0 \0abc\0Subject\n\
 refs/remotes/origin/feature/x\0origin/feature/x\0\0\0 \0def\0Other\n";
         let b = branches(raw);
         assert_eq!(b.len(), 2);
         assert!(b[0].head && !b[0].remote);
+        assert_eq!(b[0].name, "main");
         assert_eq!(b[1].split_remote(), Some(("origin", "feature/x")));
         let t = tags("v1.0\0abc\0tag\0Release\nv0.9\0def\0commit\0Old\n");
         assert!(t[0].annotated && !t[1].annotated);

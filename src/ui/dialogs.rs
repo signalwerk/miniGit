@@ -25,6 +25,7 @@ pub enum Dialog {
     AddRemote { name: String, url: String, focus: bool },
     Confirm { title: String, message: String, confirm: String, danger: bool, intent: Box<Intent> },
     Error { title: String, error: GitError },
+    RemoveRepository { path: String },
 }
 
 pub enum DialogResult {
@@ -80,6 +81,25 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
     let modal = dialog_modal(ctx, "dialog").show(ctx, |ui| {
         ui.set_width(460.0_f32.min(ctx.content_rect().width() - 80.0));
         match dialog {
+            Dialog::RemoveRepository { path } => {
+                dialog_title(ui, "Remove Repository");
+                ui.add(egui::Label::new(RichText::new(path.as_str()).monospace()).wrap());
+                ui.add_space(12.0);
+                ui.label("Remove this repository from the list, or move its folder to Trash?");
+                ui.add_space(8.0);
+                hint(ui, "Remove from List keeps all files on disk. Move to Trash moves the entire folder, including Git history and uncommitted changes, to the system Trash.");
+                let exists = std::path::Path::new(path.as_str()).is_dir();
+                if !exists { hint(ui, "This folder is missing. You can still remove it from the list."); }
+                dialog_footer(ui, |ui| {
+                    if secondary_button(ui, "Cancel").clicked() { result = DialogResult::Close; }
+                    if ui.add_enabled_ui(exists, |ui| danger_button(ui, "Move to Trash")).inner.clicked() {
+                        result = DialogResult::Submit(Intent::Confirmed(Box::new(Intent::RemoveRepository { path: path.clone(), trash: true })));
+                    }
+                    if primary_button(ui, "Remove from List", true).clicked() {
+                        result = DialogResult::Submit(Intent::Confirmed(Box::new(Intent::RemoveRepository { path: path.clone(), trash: false })));
+                    }
+                });
+            }
             Dialog::Clone { url, parent, name, name_edited, focus } => {
                 dialog_title(ui, "Clone Repository");
                 field_label(ui, "Repository URL");
@@ -393,7 +413,7 @@ pub fn preferences(ctx: &egui::Context, settings: &mut Settings, prefs: &mut Pre
                 settings.theme.apply(ui.ctx());
             }
             ui.add_space(4.0);
-            ui.checkbox(&mut settings.reopen_last, "Reopen the last repository on startup");
+            ui.checkbox(&mut settings.reopen_last, "Restore open windows on startup");
             ui.add_space(18.0);
 
             section_title(ui, "Git");
@@ -511,10 +531,11 @@ pub fn shortcuts(ctx: &egui::Context) -> bool {
     let c = super::cmd();
     let s = super::shift();
     let mut close = false;
-    let sections: [(&str, Vec<(&str, String)>); 4] = [
+    let sections: [(&str, Vec<(&str, String)>); 5] = [
         (
             "Repository",
             vec![
+                ("New repository overview window", format!("{c}N")),
                 ("Open / clone / new repository", format!("{c}O / {c}{s}O / {c}{s}N")),
                 ("Close repository", format!("{c}W")),
                 ("Fetch / pull / push", format!("{c}{s}F / {c}{s}L / {c}{s}P")),
@@ -530,6 +551,14 @@ pub fn shortcuts(ctx: &egui::Context) -> bool {
                 ("Refresh", format!("{c}R")),
                 ("Show / hide log", format!("{c}L")),
                 ("Preferences", format!("{c},")),
+            ],
+        ),
+        (
+            "Changes file list / tree",
+            vec![
+                ("Previous / next row", "↑ / ↓".into()),
+                ("Collapse / expand folder", "← / →".into()),
+                ("Stage / unstage selected file or folder", "Space".into()),
             ],
         ),
         (

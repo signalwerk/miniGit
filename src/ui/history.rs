@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, FontId, Margin, RichText, Sense, Ui, pos2, vec2};
 
-use super::{DiffSettings, file_row};
+use super::{file_row, files};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
 use crate::git::parse::Commit;
 use crate::theme::Palette;
@@ -10,13 +10,15 @@ use crate::theme::Palette;
 pub fn ui(
     ui: &mut Ui,
     repo: &mut Repo,
-    diff: &mut DiffSettings,
-    all_branches: &mut bool,
+    settings: &mut crate::app::Settings,
     tools: ToolAvailability,
     intents: &mut Vec<Intent>,
 ) {
+    let crate::app::Settings { diff, files: lists, history_all: all_branches, .. } = settings;
     let pal = crate::theme::palette(ui.ctx());
     let Some(snap) = repo.snap.clone() else { return };
+    let scope = repo.history_scope(*all_branches);
+    let history_ready = snap.history_scope == scope;
 
     egui::Panel::left("commits")
         .resizable(true)
@@ -26,9 +28,19 @@ pub fn ui(
         .show(ui, |ui| {
             egui::Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let title = match &scope {
+                    crate::git::repo::HistoryScope::Reference(reference) => {
+                        if let Some(name) = reference.strip_prefix("refs/tags/") { format!("Tag: {name}") }
+                        else if let Some(name) = reference.strip_prefix("refs/heads/") { format!("Branch: {name}") }
+                        else if let Some(name) = reference.strip_prefix("refs/remotes/") { format!("Remote branch: {name}") }
+                        else { reference.clone() }
+                    }
+                    _ => "History".into(),
+                };
+                ui.label(RichText::new(title).strong());
                 ui.horizontal(|ui| {
                     if ui.checkbox(all_branches, "All branches").on_hover_text("Show commits of every branch and tag").changed() {
-                        intents.push(Intent::Refresh);
+                        intents.push(Intent::ShowHistoryRef(None));
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut repo.history_filter)
@@ -42,16 +54,17 @@ pub fn ui(
                 .log
                 .iter()
                 .filter(|c| {
-                    filter.is_empty()
+                    history_ready && (filter.is_empty()
                         || c.subject.to_lowercase().contains(&filter)
                         || c.author.to_lowercase().contains(&filter)
-                        || c.hash.starts_with(&filter)
+                        || c.hash.starts_with(&filter))
                 })
                 .collect();
             if commits.is_empty() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(if snap.log.is_empty() { "No commits yet" } else { "No matching commits" }).color(pal.text_dim));
+                    if !history_ready { ui.spinner(); }
+                    ui.label(RichText::new(if !history_ready { "Loading history…" } else if snap.log.is_empty() { "No commits yet" } else { "No matching commits" }).color(pal.text_dim));
                 });
                 return;
             }
@@ -61,11 +74,16 @@ pub fn ui(
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for c in &commits[range] {
                     let selected = repo.selected_commit.as_deref() == Some(c.hash.as_str());
-                    let r = commit_row(ui, c, selected, &remotes, pal);
+                    let (r, context_tag) = commit_row(ui, c, selected, &remotes, pal);
                     if r.clicked() {
                         intents.push(Intent::SelectCommit(c.hash.clone()));
                     }
                     r.context_menu(|ui| {
+                        if let Some(tag) = &context_tag
+                            && ui.button("Copy Tag Name").clicked()
+                        {
+                            intents.push(Intent::Copy(tag.clone()));
+                        }
                         if ui.button("Copy Hash").clicked() {
                             intents.push(Intent::Copy(c.hash.clone()));
                         }
@@ -146,21 +164,25 @@ pub fn ui(
                     .size(12.5)
                     .strong()
                     .color(pal.text_dim));
+                ui.checkbox(&mut lists.tree, "Tree view");
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    for file in &detail.files {
+                    let paths: Vec<&str> = detail.files.iter().map(|f| f.path.as_str()).collect();
+                    ui.push_id(&repo.root, |ui| files::show(ui, "commit-files", lists.tree, &paths, |ui, index, tree| {
+                        let file = &detail.files[index];
                         let sel = Selection::CommitFile {
                             hash: detail.hash.clone(),
                             parent: detail.parents.first().cloned(),
                             file: file.clone(),
                         };
                         let selected = repo.selection.as_ref() == Some(&sel);
+                        let path = if tree { super::split_path(&file.path).0 } else { &file.path };
                         let label = match &file.orig {
-                            Some(o) => format!("{} ← {}", file.path, super::split_path(o).0),
-                            None => file.path.clone(),
+                            Some(o) => format!("{} ← {}", path, super::split_path(o).0),
+                            None => path.to_owned(),
                         };
-                        let r = file_row(ui, file.status, &label, selected, ui.available_width());
+                        let r = file_row(ui, file.status, &label, selected, ui.available_width()).on_hover_text(&file.path);
                         if r.clicked() {
                             intents.push(Intent::Select(sel.clone()));
                         }
@@ -172,7 +194,7 @@ pub fn ui(
                                 intents.push(Intent::Copy(file.path.clone()));
                             }
                         });
-                    }
+                    }));
                 });
             });
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -207,8 +229,11 @@ pub fn ui(
     });
 }
 
-fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: &Palette) -> egui::Response {
+fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: &Palette) -> (egui::Response, Option<String>) {
+    let tag_id = ui.id().with(("history-context-tag", &c.hash));
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    // Remember the tag under the initial right-click while the pointer moves into the menu.
+    if response.secondary_clicked() { ui.ctx().data_mut(|data| data.remove_temp::<String>(tag_id)); }
     let p = ui.painter_at(rect);
     if selected {
         p.rect_filled(rect, 0.0, pal.accent_bg);
@@ -226,6 +251,12 @@ fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: 
             break;
         }
         let badge = egui::Rect::from_min_size(pos2(x, top - 8.0), vec2(w, 16.0));
+        if response.secondary_clicked()
+            && response.interact_pointer_pos().is_some_and(|pos| badge.contains(pos))
+            && let Some(tag) = r.strip_prefix("tag: ")
+        {
+            ui.ctx().data_mut(|data| data.insert_temp(tag_id, tag.to_owned()));
+        }
         p.rect_filled(badge, 4.0, bg);
         p.galley(pos2(x + 5.0, top - galley.size().y / 2.0), galley, fg);
         x += w + 4.0;
@@ -247,7 +278,8 @@ fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: 
         FontId::proportional(11.5),
         pal.text_dim,
     );
-    response.on_hover_text(format!("{}\n{} <{}>\n{}", c.subject, c.author, c.email, c.date))
+    let context_tag = ui.ctx().data(|data| data.get_temp::<String>(tag_id));
+    (response.on_hover_text(format!("{}\n{} <{}>\n{}", c.subject, c.author, c.email, c.date)), context_tag)
 }
 
 /// Badge text and colours for a decoration like `HEAD -> main`, `origin/x`, `tag: v1`.
@@ -262,5 +294,49 @@ fn ref_style(r: &str, remotes: &[String], pal: &Palette) -> (String, Color32, Co
         (r.to_owned(), pal.text_dim, pal.toolbar)
     } else {
         (r.to_owned(), pal.accent, pal.accent_bg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_context_keeps_the_exact_badge_name_until_another_right_click() {
+        let ctx = egui::Context::default();
+        let commit = Commit {
+            hash: "abcdef".into(), short: "abc".into(), parents: Vec::new(), author: "Test".into(),
+            email: "test@example.com".into(), date: String::new(), relative: String::new(),
+            refs: vec!["tag: releases/one".into(), "tag: releases/two".into()], subject: "Tagged commit".into(),
+        };
+        let draw = |events| {
+            let mut tag = None;
+            let mut output = ctx.run_ui(egui::RawInput { events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 100.0))),
+                ..Default::default() }, |ui| {
+                tag = commit_row(ui, &commit, false, &[], crate::theme::palette(&ctx)).1;
+            });
+            let badge_color = crate::theme::palette(&ctx).conflict_bg;
+            let badges: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == badge_color => Some(rect.rect),
+                _ => None,
+            }).collect();
+            output.textures_delta.clear();
+            (badges, tag)
+        };
+        let (badges, _) = draw(vec![]);
+        assert_eq!(badges.len(), 2);
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Secondary, modifiers: egui::Modifiers::NONE,
+        };
+        for (badge, name) in badges.iter().zip(["releases/one", "releases/two"]) {
+            let pos = badge.center();
+            draw(vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+            assert_eq!(draw(vec![click(pos, false)]).1.as_deref(), Some(name));
+            assert_eq!(draw(vec![egui::Event::PointerMoved(pos2(500.0, 30.0))]).1.as_deref(), Some(name));
+        }
+        let subject = pos2(500.0, 13.0);
+        draw(vec![egui::Event::PointerMoved(subject), click(subject, true)]);
+        assert!(draw(vec![click(subject, false)]).1.is_none());
     }
 }

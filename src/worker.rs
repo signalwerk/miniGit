@@ -22,6 +22,8 @@ pub enum After {
     Committed,
     /// Open this repository (after clone / init).
     Open(PathBuf),
+    /// Forget this saved repository only after its folder reached Trash.
+    RemoveRepository(String),
     /// Push this tag to this remote next.
     PushTag(String, String),
 }

@@ -1,5 +1,6 @@
 //! Repository queries and operations on top of [`Git`].
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::parse::{self, Branch, ChangedFile, Commit, FileStatus, Head, Remote, Tag};
@@ -36,16 +37,26 @@ impl RepoState {
     }
 }
 
+/// The refs whose reachable commits appear in History.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryScope {
+    Head,
+    All,
+    Reference(String),
+}
+
 /// Everything the UI shows about a repository, loaded in one go.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub head: Head,
     pub files: Vec<FileStatus>,
+    pub unchanged: Vec<String>,
     pub branches: Vec<Branch>,
     pub tags: Vec<Tag>,
     pub remotes: Vec<Remote>,
     pub state: RepoState,
     pub log: Vec<Commit>,
+    pub history_scope: HistoryScope,
     /// Prepared merge message (`.git/MERGE_MSG`), if any.
     pub merge_msg: Option<String>,
 }
@@ -84,6 +95,10 @@ pub fn discover(git: &Git, path: &Path) -> Result<PathBuf, GitError> {
 }
 
 pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Result<Snapshot, GitError> {
+    snapshot_history(git, root, &if all_branches { HistoryScope::All } else { HistoryScope::Head }, limit)
+}
+
+pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usize) -> Result<Snapshot, GitError> {
     let git_dir = PathBuf::from(
         git.cmd(root).args(["rev-parse", "--absolute-git-dir"]).quiet().text()?.trim(),
     );
@@ -93,6 +108,11 @@ pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Res
         .quiet()
         .run()?;
     let (head, files) = parse::status(&raw);
+    let changed: HashSet<&str> = files.iter().flat_map(|f| std::iter::once(f.path.as_str()).chain(f.orig.as_deref())).collect();
+    let tracked = git.cmd(root).args(["ls-files", "--cached", "-z"]).quiet().run()?;
+    let unchanged = tracked.split(|b| *b == 0).filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .filter(|p| !changed.contains(p.as_str())).collect::<BTreeSet<_>>().into_iter().collect();
     let branches = parse::branches(
         &git.cmd(root)
             .args(["for-each-ref", parse::REF_FORMAT, "--sort=refname", "refs/heads", "refs/remotes"])
@@ -106,7 +126,7 @@ pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Res
             .text()?,
     );
     let remotes = parse::remotes(&git.cmd(root).args(["remote", "-v"]).quiet().text()?);
-    let log = if head.unborn() && !all_branches {
+    let log = if head.unborn() && *scope == HistoryScope::Head {
         Vec::new()
     } else {
         let mut cmd = git.cmd(root).args([
@@ -117,9 +137,14 @@ pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Res
             "--date-order",
             &format!("-n{limit}"),
         ]);
-        if all_branches {
-            cmd = cmd.args(["--branches", "--remotes", "--tags", "HEAD"]);
-        }
+        cmd = match scope {
+            HistoryScope::Head => cmd.args(["HEAD", "--"]),
+            HistoryScope::All => {
+                let cmd = cmd.args(["--branches", "--remotes", "--tags"]);
+                if head.unborn() { cmd } else { cmd.arg("HEAD") }
+            }
+            HistoryScope::Reference(reference) => cmd.args([reference.as_str(), "--"]),
+        };
         // An empty repository has nothing to log; treat that as no history.
         cmd.quiet().text().map(|s| parse::log(&s)).unwrap_or_default()
     };
@@ -148,11 +173,13 @@ pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Res
     Ok(Snapshot {
         head,
         files,
+        unchanged,
         branches,
         tags,
         remotes,
         state,
         log,
+        history_scope: scope.clone(),
         merge_msg,
     })
 }
@@ -592,6 +619,79 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_tag_and_remote_histories_are_scoped_without_checkout() {
+        let git = Git::new("", None, None);
+        let root = std::env::temp_dir().join(format!("minigit-ref-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        init(&git, &root).unwrap();
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+            git.cmd(&root).args(["config", key, value]).run().unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "base\n").unwrap();
+        stage_all(&git, &root).unwrap();
+        commit(&git, &root, "Base", false).unwrap();
+        let main = snapshot(&git, &root, false, 100).unwrap().current_branch().unwrap().to_owned();
+        git.cmd(&root).args(["tag", "shared"]).run().unwrap();
+        create_branch(&git, &root, "shared", None, true).unwrap();
+        std::fs::write(root.join("notes.txt"), "feature\n").unwrap();
+        stage_all(&git, &root).unwrap();
+        commit(&git, &root, "Feature only", false).unwrap();
+        git.cmd(&root).args(["update-ref", "refs/remotes/origin/shared", "HEAD"]).run().unwrap();
+        checkout(&git, &root, &main).unwrap();
+        std::fs::write(root.join("notes.txt"), "main\n").unwrap();
+        stage_all(&git, &root).unwrap();
+        commit(&git, &root, "Main only", false).unwrap();
+        for (reference, subjects) in [
+            ("refs/heads/shared", vec!["Feature only", "Base"]),
+            ("refs/remotes/origin/shared", vec!["Feature only", "Base"]),
+            ("refs/tags/shared", vec!["Base"]),
+        ] {
+            let scope = HistoryScope::Reference(reference.into());
+            let snap = snapshot_history(&git, &root, &scope, 100).unwrap();
+            assert_eq!(snap.history_scope, scope);
+            assert!(snap.local_branches().any(|b| b.name == "shared"));
+            assert!(snap.tags.iter().any(|t| t.name == "shared"));
+            assert_eq!(snap.current_branch(), Some(main.as_str()));
+            assert_eq!(snap.log.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), subjects);
+            assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "main\n");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unchanged_files_exclude_changes_untracked_and_ignored_paths() {
+        let git = Git::new("", None, None);
+        let root = std::env::temp_dir().join(format!("minigit-unchanged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        init(&git, &root).unwrap();
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+            git.cmd(&root).args(["config", key, value]).run().unwrap();
+        }
+        std::fs::create_dir(root.join("nested folder")).unwrap();
+        let clean = "nested folder/clean\tfile\n.txt";
+        for path in [clean, "modified.txt", "staged.txt", "deleted.txt", "rename.txt"] {
+            std::fs::write(root.join(path), "original\n").unwrap();
+        }
+        stage_all(&git, &root).unwrap();
+        commit(&git, &root, "Initial", false).unwrap();
+        assert_eq!(snapshot(&git, &root, false, 10).unwrap().unchanged.len(), 5);
+        std::fs::write(root.join("modified.txt"), "modified\n").unwrap();
+        std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        stage(&git, &root, &["staged.txt".into()]).unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        git.cmd(&root).args(["mv", "rename.txt", "renamed.txt"]).run().unwrap();
+        std::fs::write(root.join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+        let snap = snapshot(&git, &root, false, 10).unwrap();
+        assert_eq!(snap.unchanged, [clean]);
+        assert!(snap.files.iter().any(|f| f.path == "new.txt"));
+        assert!(!snap.files.iter().any(|f| f.path == "ignored.txt"));
+        assert_eq!(Source::Worktree(clean.into()).read(&git, &root).unwrap(), b"original\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Run a real git workflow in a temporary folder: init, commit, branch,
     /// merge with a conflict, resolve, tag, clone and push to a bare remote.

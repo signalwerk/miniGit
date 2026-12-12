@@ -99,7 +99,7 @@ impl DiffView {
         }
         self.items_key = Some(key);
         let rows = &self.diff.rows;
-        let mut keep = vec![!s.collapse; rows.len()];
+        let mut keep = vec![!s.collapse || self.diff.hunks.is_empty(); rows.len()];
         if s.collapse {
             for h in &self.diff.hunks {
                 let from = h.start.saturating_sub(s.context);
@@ -488,6 +488,15 @@ mod tests {
             "new".into(),
             DiffOptions::default(),
         )
+    }
+
+    #[test]
+    fn unchanged_contents_are_visible_even_with_collapse_enabled() {
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        let mut v = view(&text, &text);
+        v.rebuild_items(&DiffSettings::default());
+        assert_eq!(v.items, (0..20).map(Item::Both).collect::<Vec<_>>());
+        assert!(v.hunk_items.is_empty());
     }
 
     #[test]
