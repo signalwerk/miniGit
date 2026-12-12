@@ -67,7 +67,8 @@ def capture(binary, helper, args, env, profile, destination, width, height, log,
     }))
     bundle = binary.parent.parent.parent
     # LaunchServices supplies the native app lifecycle and initial drawing events.
-    env = {"MINIGIT_STORAGE_PATH": str(profile), "GIT_CONFIG_GLOBAL": "/dev/null",
+    env = {"MINIGIT_STORAGE_PATH": str(profile), "MINIGIT_SCREENSHOT_PROFILE": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_NOSYSTEM": "1", **env}
     run("open", "-n", *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
         "--stdout", str(log), "--stderr", str(log), str(bundle), "--args", *args,

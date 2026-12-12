@@ -75,8 +75,13 @@ fn main() {
             if let Err(e) = app::spawn_window(Some(id)) { log::error!("Could not restore window: {e}"); }
         }
     }
-    let persistence_path = session.as_ref().map(session::Session::native_profile)
-        .or_else(|| std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from));
+    // Screenshot captures seed an isolated profile with exact window geometry.
+    let persistence_path = if std::env::var_os("MINIGIT_SCREENSHOT_PROFILE").is_some() {
+        std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from)
+    } else {
+        session.as_ref().map(session::Session::native_profile)
+            .or_else(|| std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from))
+    };
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MiniGit")

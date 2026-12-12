@@ -126,7 +126,8 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Stale askpass dirs:** `minigit-<pid>` folders of killed instances are removed
   at startup when their socket refuses connections.
 - **Screenshot automation:** `MINIGIT_STORAGE_PATH` (isolated RON profile) and
-  `MINIGIT_VIEW=history|preferences|clone`. Window IDs come from the Swift helper;
+  `MINIGIT_SCREENSHOT_PROFILE=1` seed the native window geometry despite per-window
+  session profiles; `MINIGIT_VIEW=history|preferences|clone` selects a view. Window IDs come from the Swift helper;
   capture with `screencapture -l`.
 - **Repositories / windows:** Cmd+N launches another process with `--repositories`
   (`--projects` remains an alias), bypassing session restoration. The overview's left sidebar
