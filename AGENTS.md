@@ -124,7 +124,8 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Log order:** use `--date-order`; demo/test commits in the same second otherwise
   come out in an unstable order. Pin tag dates (`GIT_COMMITTER_DATE`) in demos too.
 - **Stale askpass dirs:** `minigit-<pid>` folders of killed instances are removed
-  at startup when their socket refuses connections.
+  at startup when their socket refuses connections. A live listener ignores probes
+  that connect and close without sending a prompt.
 - **Screenshot automation:** `MINIGIT_STORAGE_PATH` (isolated RON profile) and
   `MINIGIT_SCREENSHOT_PROFILE=1` seed the native window geometry despite per-window
   session profiles; `MINIGIT_VIEW=history|preferences|clone` selects a view. Window IDs come from the Swift helper;

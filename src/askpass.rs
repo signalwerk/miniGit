@@ -147,7 +147,8 @@ fn serve<S: Read + Write>(
     ctx: &egui::Context,
 ) {
     let mut line = String::new();
-    if BufReader::new(&mut stream).read_line(&mut line).is_err() {
+    // Another window checking for a stale socket connects and closes without sending data.
+    if !matches!(BufReader::new(&mut stream).read_line(&mut line), Ok(n) if n > 0) {
         return;
     }
     let text = line.trim_end_matches(['\r', '\n']).to_owned();
@@ -206,6 +207,25 @@ mod tests {
             kind_of("Are you sure you want to continue connecting (yes/no/[fingerprint])? "),
             PromptKind::Confirm
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_probe_does_not_enqueue_a_prompt() {
+        use std::os::unix::net::UnixStream;
+
+        let (mut probe, connection) = UnixStream::pair().unwrap();
+        probe.shutdown(std::net::Shutdown::Write).unwrap();
+        probe.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server = std::thread::spawn(move || {
+            let pending = Mutex::default();
+            serve(connection, &pending, &Mutex::default(), &egui::Context::default());
+            assert!(pending.lock().unwrap().is_empty());
+        });
+
+        // The server closes the connection without waiting for input from the UI.
+        assert_eq!(probe.read(&mut [0; 1]).unwrap(), 0);
+        server.join().unwrap();
     }
 
     #[cfg(unix)]
