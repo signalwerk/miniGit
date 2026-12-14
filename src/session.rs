@@ -163,7 +163,23 @@ impl Session {
         Ok(Self { store, id, _lease: lease, settings, window, restored, children })
     }
 
+    pub fn sibling(&self, restore: Option<&str>) -> io::Result<Self> {
+        Self::at(self.store.profile.clone(), restore, true)
+    }
+
+    pub fn viewport_id(&self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(&self.id)
+    }
+
     pub fn native_profile(&self) -> PathBuf { self.store.directory().join(format!("{}.ron", self.id)) }
+
+    pub fn native_values(&self) -> io::Result<HashMap<String, String>> {
+        profile_values(&self.native_profile())
+    }
+
+    pub fn save_native_values(&self, values: &HashMap<String, String>) -> io::Result<()> {
+        write_ron(&self.native_profile(), values)
+    }
 
     /// Merge only checkboxes actually changed here; other windows retain their local values.
     pub fn defaults_changed(&self, before: &FileListSettings, after: &FileListSettings) -> io::Result<()> {

@@ -20,7 +20,7 @@ pub fn ui(
     let scope = repo.history_scope(*all_branches);
     let history_ready = snap.history_scope == scope;
 
-    egui::Panel::left("commits")
+    egui::Panel::left(crate::ui::window_id(ui.ctx(), "commits"))
         .resizable(true)
         .default_size(340.0)
         .size_range(260.0..=720.0)
@@ -121,7 +121,7 @@ pub fn ui(
             });
             return;
         };
-        egui::Panel::top("commit-detail")
+        egui::Panel::top(crate::ui::window_id(ui.ctx(), "commit-detail"))
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(14, 10)))
             .show(ui, |ui| {
                 let (subject, body) = detail.message.split_once('\n').unwrap_or((&detail.message, ""));
@@ -154,7 +154,7 @@ pub fn ui(
                     }
                 });
             });
-        egui::Panel::left("commit-files")
+        egui::Panel::left(crate::ui::window_id(ui.ctx(), "commit-files"))
             .resizable(true)
             .default_size(210.0)
             .size_range(150.0..=480.0)
@@ -200,19 +200,21 @@ pub fn ui(
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let Some(sel) = repo.selection.clone() else { return };
             match &mut repo.diff {
-                Some(view) => view.ui(ui, diff, |ui| {
-                    let (name, _) = super::split_path(sel.path());
-                    ui.label(RichText::new(name).strong()).on_hover_text(sel.path());
-                    ui.add_space(6.0);
-                    if ui
-                        .add_enabled(tools.diff, egui::Button::new("External Diff"))
-                        .on_disabled_hover_text("Choose an external diff tool in Preferences")
-                        .clicked()
-                    {
-                        intents.push(Intent::ExternalDiff(sel.clone()));
-                    }
-                    ui.add_space(6.0);
-                }),
+                Some(view) => {
+                    view.ui(ui, diff, false, |ui| {
+                        let (name, _) = super::split_path(sel.path());
+                        ui.label(RichText::new(name).strong()).on_hover_text(sel.path());
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(tools.diff, egui::Button::new("External Diff"))
+                            .on_disabled_hover_text("Choose an external diff tool in Preferences")
+                            .clicked()
+                        {
+                            intents.push(Intent::ExternalDiff(sel.clone()));
+                        }
+                        ui.add_space(6.0);
+                    });
+                }
                 None => {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| match &repo.diff_error {

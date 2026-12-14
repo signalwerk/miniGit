@@ -1,9 +1,10 @@
-//! Shared project preferences for the separate processes used by native windows.
+//! Shared project preferences across windows and independent launches.
 
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub struct Projects {
     path: PathBuf,
 }

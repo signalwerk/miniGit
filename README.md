@@ -20,6 +20,7 @@ view.
     **Amend last commit** rewrites the previous one.
 - **Diff view**
   - Unified or side-by-side, with tree-sitter syntax colours and word-level emphasis.
+  - Select lines to stage or discard part of a file.
   - Fold unchanged lines, ignore whitespace, step through changes with `n` / `p`.
 - **History**: commits of the current branch or all branches, with branch and tag
   labels, a filter (message, author, hash) and the changes of each commit.
@@ -29,7 +30,7 @@ view.
 - **Tags**: lightweight or annotated, on any commit; push one tag or all, delete
   locally and on the remote.
 - **Remotes**: clone, fetch, pull (merge, rebase or fast-forward only), push (with
-  tags, or force-with-lease), add and remove remotes. Network operations show
+  tags, or force-with-lease), add, edit and remove remotes. Network operations show
   progress and can be cancelled.
 - **Conflicts**: a banner shows the merge, rebase, cherry-pick or revert in
   progress. For each conflicted file you can compare both sides, use ours or
@@ -45,7 +46,7 @@ view.
 
 MiniGit runs the `git` command that is already installed. On macOS, install the
 Xcode command-line tools (`xcode-select --install`) or Git from Homebrew. If
-Git lives elsewhere, set its path in **Preferences → Git executable**.
+Git lives elsewhere, set its path in **Preferences → Git → Git executable**.
 
 ## Install
 
@@ -87,8 +88,9 @@ app. Porting help is welcome; see [Contributing](#contributing).
 - **Open…** (`Mod+O`) a folder inside a working tree, **Clone…** (`Mod+Shift+O`) a
   URL, or create a **New** repository (`Mod+Shift+N`). Recent repositories are listed
   on the start screen. On launch, MiniGit restores the windows from your last session.
-- **New Window** (`Mod+N`) always opens the **Repositories** overview. Saved
-  repositories appear in the left sidebar. Double-click one to open it in that window.
+- **New Window** (`Mod+N`) opens the **Repositories** overview in a new window
+  of the same MiniGit instance. Double-click a saved repository in the left sidebar
+  to open it in that window.
 - **Tree view** and **Show unchanged** belong to each window. Changing either also
   sets that option’s default for new windows, including after restarting MiniGit.
 - **Quit** saves all open windows, their sizes/layouts, selected views and unfinished
@@ -137,14 +139,29 @@ means some changes are staged: click to stage the remaining changes, or right-cl
 and choose **Unstage**. Folder checkboxes apply to their changed files. Conflicted
 files must be resolved before staging.
 
-Click a row to focus the list, then use **Up/Down** to select visible files and
-folders. **Left/Right** collapse or expand folders and move between parents and
-children. **Space** applies the selected row's staging checkbox action. Selection
-scrolls into view; these keys leave text fields and dialogs alone.
+Click a file or folder to select it. **Cmd-click** toggles a row and sets the
+anchor for the next range. **Shift-click** selects from the anchor through the
+clicked row. **Cmd-Shift-click** adds that range to the existing selection.
+Ranges span visible rows at every depth. Selecting a folder leaves its children
+independent. Click the disclosure triangle to expand or collapse it. Collapsing
+removes hidden rows from the selection. Click empty space or press **Esc** to clear.
+
+Use **Up/Down** to move between rows and **Option-Up/Down** to jump to the first
+or last row. **Left/Right** collapse or expand a folder, or move to its parent or
+first child. Add **Option** to collapse or expand recursively. **Cmd** moves focus
+without changing the selection. **Shift** and **Cmd-Shift** extend ranges as with
+the mouse. **Cmd-Space** toggles the focused row. **Space** applies its staging
+checkbox. On Linux use Ctrl for Cmd and Alt for Option.
 
 The two status badges show **staged** and **working-tree** changes. Click a badge to
 inspect that version. For partially staged files, the diff toolbar also switches
 between **Staged** and **Unstaged**. The checkbox above the list stages or unstages all.
+
+In an **Unstaged** text diff, click or drag across changed lines and choose
+**Stage Lines** or **Discard Lines**. Discard asks for confirmation. Shift-click
+extends the selection, Cmd-click (Ctrl-click on Linux) toggles individual lines,
+and Esc clears it. In **Unified**, select both the removed and added lines to
+take a replacement together. In **Split**, clicking either side selects the pair.
 
 In Changes, enable **Tree view** to group files into collapsible folders, or turn
 it off for the flat list. **Show unchanged** adds tracked files without local
@@ -171,7 +188,7 @@ that branch selected; choose **Merge** to proceed. Press Escape to cancel a drag
 
 ## External diff and merge tools
 
-In **Preferences**, choose a tool for **External Diff** (any file, staged or
+In **Preferences → Tools**, choose a tool for **External Diff** (any file, staged or
 not, and files in history) and **Open in Merge Tool** (conflicted files):
 
 | Preset | Diff | Merge |
@@ -202,7 +219,14 @@ selects MiniDiff if it is installed.
 
 ## Keyboard
 
-`Mod` means Command (`⌘`) on macOS and Ctrl on other platforms.
+Open **Preferences → Shortcuts** or choose **Keyboard Shortcuts** from the menu.
+Search for an action, click its current binding and press the new keys. Esc cancels
+recording. If a key combination is already taken, clear it with **×** on the other
+action first. **Reset** restores one default and **Reset All** restores them all.
+Shortcuts apply across windows. **Stage selected lines** and **Discard selected
+lines** are available to assign and start without shortcuts.
+
+The table shows the defaults. `Mod` means Command (`⌘`) on macOS and Ctrl on other platforms.
 
 | Action | Keys |
 | --- | --- |
@@ -217,19 +241,23 @@ selects MiniDiff if it is installed.
 | Show in file manager | `Mod+Shift+R` |
 | Preferences | `Mod+,` |
 | Changes: previous / next row | `↑` / `↓` |
+| Changes: select all visible / clear | `Mod+A` / `Esc` |
+| Changes: toggle focused row | `Mod+Space` |
 | Changes tree: collapse / expand folder | `←` / `→` |
-| Changes: stage / unstage selected row | `Space` |
+| Changes: stage / unstage focused row | `Space` |
 | Diff: next / previous change | `n` `p` (or `j` `k`) |
 | Diff: unified ⇄ side by side / collapse / whitespace | `u` / `c` / `w` |
 | Diff: font size | `+` `−` |
 
 Double-click a file to stage or unstage it, and a branch to check it out.
 Right-click files, branches, tags, remotes and commits for more actions.
+To change a repository address, right-click its entry under **Remotes** and choose
+**Edit Remote URL…**. A separately configured push URL stays unchanged.
 
 ## Scope
 
 MiniGit is for everyday Git work, not every Git feature. Interactive rebase,
-stashes, submodules, partial (hunk) staging and blame are not included for now.
+stashes, submodules and blame are not included for now.
 
 ## Contributing
 

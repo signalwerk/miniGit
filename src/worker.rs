@@ -68,12 +68,12 @@ impl Worker {
             .spawn(move || {
                 for (label, job) in rx {
                     *b.lock().unwrap() = (!label.is_empty()).then_some(label);
-                    c.request_repaint();
+                    c.request_repaint_of(egui::ViewportId::ROOT);
                     let done = job();
                     *b.lock().unwrap() = None;
                     q.fetch_sub(1, Ordering::Relaxed);
                     let _ = tx.send(done);
-                    c.request_repaint();
+                    c.request_repaint_of(egui::ViewportId::ROOT);
                 }
             })
             .expect("worker thread");
@@ -92,7 +92,7 @@ impl Worker {
         let (tx, ctx) = (self.done_tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(job());
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 

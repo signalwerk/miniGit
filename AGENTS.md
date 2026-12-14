@@ -27,15 +27,19 @@ User docs are in `README.md`; the landing page is in `site/`.
   and `MINIGIT_ASKPASS_SOCKET`. `main` checks that variable first and runs as the
   askpass client (prints the answer, exit 0; exit 1 on cancel or no app).
   Remembered answers live in memory for the session only and are dropped on an auth error.
-- **Scope:** everyday Git. No interactive rebase, stash, submodules, hunk staging
-  or blame for now.
+- **Scope:** everyday Git. No interactive rebase, stash, submodules or blame for now.
 - **Contributions:** no code PRs, only prompt contributions in issues, which the
   maintainer runs. The README states the project is created with LLM assistance.
 - **Platforms:** macOS (universal, self-updating) and Linux x86_64 (tar.gz built on
   ubuntu-22.04, no self-update). Windows is unsupported (Unix socket askpass,
   `/bin/sh` tool commands). CI keeps Linux at zero clippy warnings.
 - **Menus:** no top-left repository menu. File actions live in the native macOS
-  File menu (Linux: app menu). A painted folder icon after Tag reveals the repository.
+  File menu (Linux: app menu). The toolbar starts with Fetch. Switch branches in the
+  sidebar. The labeled reveal button after Tag uses 🗀 from the same font as ⚑.
+- **Shortcuts:** define commands and defaults in `src/shortcuts.rs`. Settings store
+  only overrides and explicit unbindings. Preferences → Shortcuts records before
+  dispatch. Keep AppKit equivalents suspended while recording and synchronize them
+  from the focused window. File navigation uses the action's original modifiers.
 - **Typography:** preserve the fonts’ natural letter spacing throughout the native
   app and website; do not add letter-spacing or tracking overrides.
 - **License:** MIT.
@@ -93,9 +97,16 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   defaults, so stale saves/focus never reset them. `Snapshot.unchanged` is NUL-delimited `ls-files --cached` minus
   all status paths; `Selection::Unchanged` reads the working tree without staging
   actions. Diff views with no hunks keep all lines visible, even with Collapse on.
+- **Partial changes:** only unstaged text diffs allow line actions. Unified picks
+  deletions and insertions independently, Split picks paired rows. `git/lines.rs`
+  uses the displayed pairing, rechecks index and worktree bytes after confirmation,
+  then runs `git apply --cached` for stage or `git apply` for discard.
 - **Branch drag and drop:** sidebar branch rows use `Sense::click_and_drag` and a
   repository-scoped `BranchDrag` payload. Only the current local branch accepts a
   drop; it emits `Intent::Merge` to open the existing dialog before merging.
+- **Remote URL edits:** keep the full fetch URL from `git remote -v`, including
+  spaces in local paths. Recheck it before `remote set-url`. Preserve explicit push
+  URLs and use the original value for editing, never the redacted sidebar label.
 - **Commit editor:** `Repo.commit_subject` and `commit_description` are separate
   drafts. Compose as subject + blank line + optional description; a subject is required.
   Amend/merge prefill splits Git messages into both fields only when the draft is empty.
@@ -104,9 +115,11 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   files. Checkboxes stage/unstage files and folders; mixed means stage the remainder.
   Conflicts are excluded from checkbox actions. Status badges select the staged or
   working-tree diff. Refresh preserves the selected path when its staging side changes.
-  File-list focus owns arrow navigation (visible rows only); Left/Right handle folders.
-  Space shares checkbox staging logic, ignores repeats, and is blocked by text edits,
-  popups and modals. Cancel egui's directional focus traversal when consuming arrows.
+  `ui/changes/navigation.rs` tracks selected rows, anchor, focus and the pre-range
+  selection independently of the single diff preview. Collapse prunes hidden rows.
+  Folder IDs derive from the list and full path so recursive actions reach hidden
+  folders. Explicit clearing survives refresh. Space stages the focused row, Cmd+Space
+  toggles selection. Cancel egui's directional focus traversal when consuming arrows.
 - **History navigation:** click local/remote branches or tags to browse their scoped
   history without checkout; no History sidebar row. `Repo.history_ref` stores a fully
   qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale
@@ -115,6 +128,8 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Ref folders:** sidebar branches (including remote names) and tags split `/` into
   collapsible folders through `ui/files.rs`. Labels show only the leaf; intents and
   tooltips retain full names. Folder IDs are scoped by repository and ref section.
+- **Sidebar menus:** register background clicks before interactive rows. Key row
+  menus by full ref or repository path so refreshes cannot retarget an open menu.
 - **History tag menus:** painted badges hit-test the initial right-click and retain
   the exact tag name by commit while the pointer moves into the commit context menu.
 - **Glyphs:** verify a bundled font has a symbol before using it (⑂ rendered as
@@ -123,16 +138,19 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   `git rm --cached` instead of `restore --staged` to unstage.
 - **Log order:** use `--date-order`; demo/test commits in the same second otherwise
   come out in an unstable order. Pin tag dates (`GIT_COMMITTER_DATE`) in demos too.
-- **Stale askpass dirs:** `minigit-<pid>` folders of killed instances are removed
-  at startup when their socket refuses connections. A live listener ignores probes
-  that connect and close without sending a prompt.
+- **Askpass:** each window owns a `minigit-<pid>-<index>` socket directory and
+  prompt queue. Startup probes (including legacy PID-only dirs) send no data.
+  Ignore EOF and wake the listener on window close.
 - **Screenshot automation:** `MINIGIT_STORAGE_PATH` (isolated RON profile) and
   `MINIGIT_SCREENSHOT_PROFILE=1` seed the native window geometry despite per-window
-  session profiles; `MINIGIT_VIEW=history|preferences|clone` selects a view. Window IDs come from the Swift helper;
+  session profiles; `MINIGIT_VIEW=history|preferences|shortcuts|clone` selects a view. Window IDs come from the Swift helper;
   capture with `screencapture -l`.
-- **Repositories / windows:** Cmd+N launches another process with `--repositories`
-  (`--projects` remains an alias), bypassing session restoration. The overview's left sidebar
-  owns the saved list; double-click opens in that window. Drops validate Git folders
+- **Windows:** `src/app/windows.rs` owns one eframe event loop. Cmd+N and session restore
+  use deferred native viewports. Route menus to the focused window. Closing the
+  root with peers hides it and cancels eframe's exit until the last peer closes.
+  Scope panel IDs with `ui::window_id` and list resizable panels in `PANELS`.
+- **Repositories:** Cmd+N and `--repositories` (`--projects` alias) open the overview.
+  The left sidebar owns the saved list. Double-click opens in that window. Drops validate Git folders
   and prepend the root without opening or initializing; repository-window drops open directly.
 - **Repository removal:** `Dialog::RemoveRepository` offers list-only or system Trash
   via `Intent::Confirmed`. Trash runs serially, verifies the exact root, and forgets
@@ -146,7 +164,7 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Session restoration:** `session.rs` maintains adjacent `app.session.ron` and
   `app.windows/<id>.ron` native profiles (geometry and egui memory). Lifetime file
   locks identify live windows without PID reuse. A normal launch with no live windows
-  claims the saved session once; hidden `--restore-window <id>` starts its peers.
+  claims the saved session once and acquires its peers’ leases in-process.
   Quit broadcasts to all windows and retains their entries; closing a window removes
   only that entry. `App::logic` processes results and quit signals even when minimized.
   Window records preserve repository, view/history/selection, file/diff options and

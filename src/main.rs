@@ -10,6 +10,7 @@ mod highlight;
 mod platform;
 mod projects;
 mod session;
+mod shortcuts;
 mod text;
 mod theme;
 mod tools;
@@ -70,11 +71,6 @@ fn main() {
             None
         }
     };
-    if let Some(session) = &session {
-        for id in &session.children {
-            if let Err(e) = app::spawn_window(Some(id)) { log::error!("Could not restore window: {e}"); }
-        }
-    }
     // Screenshot captures seed an isolated profile with exact window geometry.
     let persistence_path = if std::env::var_os("MINIGIT_SCREENSHOT_PROFILE").is_some() {
         std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from)
@@ -83,12 +79,7 @@ fn main() {
             .or_else(|| std::env::var_os("MINIGIT_STORAGE_PATH").map(PathBuf::from))
     };
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MiniGit")
-        .with_app_id("minigit")
-        .with_inner_size([1280.0, 820.0])
-        .with_min_inner_size([760.0, 480.0])
-        .with_drag_and_drop(true);
+    let mut viewport = window_builder();
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
@@ -98,8 +89,17 @@ fn main() {
         persistence_path,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("MiniGit", options, Box::new(|cc| Ok(Box::new(app::MiniGitApp::new(cc, open, cli.repositories, session))))) {
+    if let Err(e) = eframe::run_native("MiniGit", options, Box::new(|cc| Ok(Box::new(app::Windows::new(cc, open, cli.repositories, session))))) {
         eprintln!("minigit: {e}");
         std::process::exit(2);
     }
+}
+
+fn window_builder() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("MiniGit")
+        .with_app_id("minigit")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_drag_and_drop(true)
 }

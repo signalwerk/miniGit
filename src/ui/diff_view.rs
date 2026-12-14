@@ -3,15 +3,18 @@
 
 use std::collections::HashSet;
 
-use egui::{Align, Align2, Color32, FontId, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, FontId, Layout, Modifiers, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use super::code::{CodeStyle, line_job, paint_filler, paint_job, paint_line_number};
 use super::{DiffSettings, icon_button, keys_free, segmented, toggle, toolbar_frame};
 use crate::diff::{DiffOptions, FileDiff, RowKind, diff_docs};
+use crate::git::lines::{Action, Edit};
+use crate::git::parse::FileStatus;
 use crate::highlight::{Highlights, highlight, language_name};
 use crate::text::{TextDoc, human_size};
+use crate::shortcuts::{self, Command};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item {
     /// Side by side: one diff row.
     Row(usize),
@@ -21,6 +24,19 @@ enum Item {
     New(usize),
     /// Hidden unchanged rows `start..end`.
     Fold(usize, usize),
+}
+
+#[derive(Default)]
+struct Selection {
+    items: HashSet<Item>,
+    anchor: Option<usize>,
+    drag: Option<Drag>,
+}
+
+struct Drag {
+    initial: HashSet<Item>,
+    subtract: bool,
+    end: Option<usize>,
 }
 
 pub struct DiffView {
@@ -35,6 +51,7 @@ pub struct DiffView {
     lang: Option<&'static str>,
     opts: DiffOptions,
     items: Vec<Item>,
+    selection: Selection,
     items_key: Option<(bool, bool, usize, usize)>,
     hunk_items: Vec<usize>,
     expanded: HashSet<usize>,
@@ -63,6 +80,7 @@ impl DiffView {
             hl_new,
             opts,
             items: Vec::new(),
+            selection: Selection::default(),
             items_key: None,
             hunk_items: Vec::new(),
             expanded: HashSet::new(),
@@ -78,11 +96,12 @@ impl DiffView {
 
     /// Whether reloaded contents equal what is shown (keeps scroll and folds).
     pub fn same_content(&self, old: &TextDoc, new: &TextDoc) -> bool {
-        let same = |a: &TextDoc, b: &TextDoc| a.binary == b.binary && a.size == b.size && a.text == b.text;
+        let same = |a: &TextDoc, b: &TextDoc| a.binary == b.binary && a.lossy == b.lossy && a.size == b.size && a.text == b.text;
         same(&self.old, old) && same(&self.new, new)
     }
 
     fn recompute(&mut self) {
+        self.selection = Selection::default();
         self.diff = if self.is_binary() { FileDiff::default() } else { diff_docs(&self.old, &self.new, self.opts) };
         self.items_key = None;
         self.current_hunk = None;
@@ -97,6 +116,11 @@ impl DiffView {
         if self.items_key == Some(key) {
             return;
         }
+        if self.items_key.is_some_and(|k| k.0 != s.unified) {
+            self.selection.items.clear();
+        }
+        self.selection.anchor = None;
+        self.selection.drag = None;
         self.items_key = Some(key);
         let rows = &self.diff.rows;
         let mut keep = vec![!s.collapse || self.diff.hunks.is_empty(); rows.len()];
@@ -168,18 +192,24 @@ impl DiffView {
     }
 
     /// Draw the view. `actions` adds buttons to the left of the toolbar.
-    pub fn ui(&mut self, ui: &mut Ui, s: &mut DiffSettings, actions: impl FnOnce(&mut Ui)) {
-        if s.diff != self.opts {
-            self.opts = s.diff;
-            self.recompute();
-        }
+    pub fn ui(&mut self, ui: &mut Ui, s: &mut DiffSettings, editable: bool, actions: impl FnOnce(&mut Ui)) -> Option<Action> {
         let st = CodeStyle::new(ui.ctx(), s.font_size);
-        self.rebuild_items(s);
         if keys_free(ui.ctx()) {
             self.keys(ui, s, st.row_h);
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         self.toolbar(ui, s, &st, actions);
+        if s.diff != self.opts {
+            self.opts = s.diff;
+            self.recompute();
+        }
+        self.rebuild_items(s);
+        let editable = editable && !self.old.lossy && !self.new.lossy;
+        if !editable || (self.has_selection() && !ui.ctx().text_edit_focused()
+            && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+            && !shortcuts::take(ui.ctx(), |cmd, _| cmd == Command::Clear).is_empty()) {
+            self.selection = Selection::default();
+        }
         if self.is_binary() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -190,57 +220,109 @@ impl DiffView {
                     RichText::new(format!("{}  →  {}", size(&self.old), size(&self.new))).color(st.pal.text_dim),
                 );
             });
-            return;
+            return None;
         }
         if self.diff.rows.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Empty file").color(st.pal.text_dim));
             });
+            return None;
+        }
+        let keyboard = if self.has_selection() && keys_free(ui.ctx()) {
+            shortcuts::take(ui.ctx(), |cmd, _| matches!(cmd, Command::StageLines | Command::DiscardLines))
+                .into_iter().find_map(|(cmd, repeat)| match (cmd, repeat) {
+                    (Command::StageLines, false) => Some(Action::Stage),
+                    (Command::DiscardLines, false) => Some(Action::Discard),
+                    _ => None,
+                })
+        } else { None };
+        let action = self.headers(ui, &st, s.unified).or(keyboard);
+        self.body(ui, &st, s.unified, editable);
+        action
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selection.items.is_empty()
+    }
+
+    pub fn edit(&self, file: &FileStatus, action: Action) -> Edit {
+        let items = &self.selection.items;
+        Edit::new(file, &self.old, &self.new, &self.diff, action, |r| {
+            let both = items.contains(&Item::Row(r));
+            let row = &self.diff.rows[r];
+            (row.left.is_some() && (both || items.contains(&Item::Old(r))),
+             row.right.is_some() && (both || items.contains(&Item::New(r))))
+        })
+    }
+
+    fn changed(&self, item: Item) -> bool {
+        match item {
+            Item::Row(r) => self.diff.rows[r].kind != RowKind::Equal,
+            Item::Old(_) | Item::New(_) => true,
+            _ => false,
+        }
+    }
+
+    fn start_selection(&mut self, index: usize, modifiers: Modifiers) {
+        let item = self.items[index];
+        if !modifiers.shift || self.selection.anchor.is_none() {
+            self.selection.anchor = Some(index);
+        }
+        self.selection.drag = Some(Drag {
+            subtract: modifiers.command && self.selection.items.contains(&item),
+            initial: if modifiers.command { self.selection.items.clone() } else { HashSet::new() },
+            end: None,
+        });
+        self.extend_selection(index);
+    }
+
+    fn extend_selection(&mut self, end: usize) {
+        let (Some(start), Some(drag)) = (self.selection.anchor, &self.selection.drag) else { return };
+        if drag.end == Some(end) {
             return;
         }
-        self.headers(ui, &st, s.unified);
-        self.body(ui, &st, s.unified);
+        let mut items = drag.initial.clone();
+        for &item in &self.items[start.min(end)..=start.max(end)] {
+            if drag.subtract {
+                items.remove(&item);
+            } else if self.changed(item) {
+                items.insert(item);
+            }
+        }
+        self.selection.items = items;
+        self.selection.drag.as_mut().unwrap().end = Some(end);
     }
 
     fn keys(&mut self, ui: &mut Ui, s: &mut DiffSettings, row_h: f32) {
-        let (next, prev, uni, col, ws, bigger, smaller) = ui.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::N) || i.consume_key(Modifiers::NONE, Key::J),
-                i.consume_key(Modifiers::NONE, Key::P) || i.consume_key(Modifiers::NONE, Key::K),
-                i.consume_key(Modifiers::NONE, Key::U),
-                i.consume_key(Modifiers::NONE, Key::C),
-                i.consume_key(Modifiers::NONE, Key::W),
-                i.consume_key(Modifiers::NONE, Key::Plus) || i.consume_key(Modifiers::NONE, Key::Equals),
-                i.consume_key(Modifiers::NONE, Key::Minus),
-            )
+        use Command::*;
+        let actions = shortcuts::take(ui.ctx(), |cmd, _| {
+            matches!(cmd, Next | NextAlt | Previous | PreviousAlt | Layout | Collapse | Whitespace | Larger | LargerAlt | Smaller)
         });
-        if next {
-            self.next_hunk(row_h);
-        }
-        if prev {
-            self.prev_hunk(row_h);
-        }
-        s.unified ^= uni;
-        s.collapse ^= col;
-        s.diff.ignore_whitespace ^= ws;
-        if bigger {
-            s.font_size = (s.font_size + 1.0).min(28.0);
-        }
-        if smaller {
-            s.font_size = (s.font_size - 1.0).max(8.0);
+        for (cmd, repeat) in actions {
+            match cmd {
+                Next | NextAlt => self.next_hunk(row_h),
+                Previous | PreviousAlt => self.prev_hunk(row_h),
+                Layout if !repeat => s.unified ^= true,
+                Collapse if !repeat => s.collapse ^= true,
+                Whitespace if !repeat => s.diff.ignore_whitespace ^= true,
+                Larger | LargerAlt => s.font_size = (s.font_size + 1.0).min(28.0),
+                Smaller => s.font_size = (s.font_size - 1.0).max(8.0),
+                _ => {}
+            }
         }
     }
 
     fn toolbar(&mut self, ui: &mut Ui, s: &mut DiffSettings, st: &CodeStyle, actions: impl FnOnce(&mut Ui)) {
+        let bindings = shortcuts::current(ui.ctx()).0;
         let toggles = |ui: &mut Ui, s: &mut DiffSettings| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                toggle(ui, &mut s.diff.ignore_whitespace, "Whitespace", "Ignore whitespace changes  (w)");
-                toggle(ui, &mut s.collapse, "↕ Collapse", "Hide unchanged lines  (c)");
+                toggle(ui, &mut s.diff.ignore_whitespace, "Whitespace", &bindings.tip(Command::Whitespace, "Ignore whitespace changes"));
+                toggle(ui, &mut s.collapse, "↕ Collapse", &bindings.tip(Command::Collapse, "Hide unchanged lines"));
                 segmented(
                     ui,
                     &mut s.unified,
-                    &[(true, "☰ Unified", "One column  (u)"), (false, "◫ Split", "Side by side  (u)")],
+                    &[(true, "☰ Unified", &bindings.tip(Command::Layout, "One column")), (false, "◫ Split", &bindings.tip(Command::Layout, "Side by side"))],
                 );
             });
         };
@@ -266,8 +348,9 @@ impl DiffView {
     }
 
     /// Which versions are compared, change navigation and counts.
-    fn headers(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool) {
+    fn headers(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool) -> Option<Action> {
         let pal = st.pal;
+        let bindings = shortcuts::current(ui.ctx()).0;
         let h = 26.0;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         let p = ui.painter().clone();
@@ -282,11 +365,26 @@ impl DiffView {
         let mut right = ui.new_child(
             egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
         );
+        if self.has_selection() {
+            let stage = right.button("Stage Lines").on_hover_text(bindings.tip(Command::StageLines, "Stage the selected changes")).clicked();
+            let discard = right.button("Discard Lines")
+                .on_hover_text(bindings.tip(Command::DiscardLines, "Discard the selected changes after confirmation")).clicked();
+            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear selection"), true).clicked() {
+                self.selection = Selection::default();
+            }
+            let count = self.selection.items.len();
+            let unit = if unified { "line" } else { "row" };
+            if right.available_width() > 110.0 {
+                p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER,
+                    format!("{count} {unit}{} selected", if count == 1 { "" } else { "s" }), font, pal.text);
+            }
+            return if stage { Some(Action::Stage) } else if discard { Some(Action::Discard) } else { None };
+        }
         let n = self.diff.hunks.len();
-        if icon_button(&mut right, "⏷", "Next change  (n)", n > 0).clicked() {
+        if icon_button(&mut right, "⏷", &bindings.tip(Command::Next, "Next change"), n > 0).clicked() {
             self.next_hunk(st.row_h);
         }
-        if icon_button(&mut right, "⏶", "Previous change  (p)", n > 0).clicked() {
+        if icon_button(&mut right, "⏶", &bindings.tip(Command::Previous, "Previous change"), n > 0).clicked() {
             self.prev_hunk(st.row_h);
         }
         let status = match (n, self.current_hunk) {
@@ -338,9 +436,10 @@ impl DiffView {
             label(rect.left() + half, limit, "+", pal.add_fg, &self.new_label);
             p.vline(rect.left() + half, rect.y_range(), Stroke::new(1.0, pal.border));
         }
+        None
     }
 
-    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool) {
+    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool, editable: bool) {
         let pal = st.pal;
         let max_line = self.old.len().max(self.new.len());
         let gutter = st.gutter_width(max_line);
@@ -358,10 +457,40 @@ impl DiffView {
         area.show_rows(ui, st.row_h, self.items.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
+            if self.selection.drag.is_some() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    let y = pos.y.clamp(body_rect.top(), body_rect.bottom().max(body_rect.top()));
+                    let index = range.start + ((y - ui.cursor().top()) / st.row_h) as usize;
+                    self.extend_selection(index.min(self.items.len() - 1));
+                    if y != pos.y && ui.input(|i| i.pointer.primary_down()) {
+                        let speed = ((y - pos.y) * 12.0).clamp(-900.0, 900.0);
+                        let delta = speed * ui.input(|i| i.stable_dt.min(0.05));
+                        ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.selection.drag = None;
+                }
+            }
             for index in range {
                 let item = self.items[index];
-                let sense = if matches!(item, Item::Fold(..)) { Sense::click() } else { Sense::hover() };
+                let fold = matches!(item, Item::Fold(..));
+                let sense = if fold { Sense::click() } else if editable { Sense::click_and_drag() } else { Sense::hover() };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, st.row_h), sense);
+                if editable && !fold && response.contains_pointer() && response.enabled() && ui.input(|i| i.pointer.primary_pressed()) {
+                    self.start_selection(index, ui.input(|i| i.modifiers));
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        self.selection.drag = None;
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if editable && self.changed(item) && response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if ui.ctx().pointer_hover_pos().is_some_and(|p| p.x < rect.left() + 2.0 * gutter) {
+                        response.clone().on_hover_text(format!("Click or drag to select changes. Shift extends, {}click toggles.", super::cmd()));
+                    }
+                }
                 let painter = ui.painter_at(rect);
                 match item {
                     Item::Fold(start, end) => {
@@ -407,18 +536,20 @@ impl DiffView {
             _ => (None, pal.gutter_bg, Color32::TRANSPARENT, "", pal.text_dim),
         };
         let gutters = Rect::from_min_size(rect.min, vec2(gutter * 2.0, rect.height()));
+        let selected = self.selection.items.contains(&item);
+        let (gutter_bg, fg) = if selected { (pal.accent, pal.bg) } else { (gutter_bg, pal.gutter_fg) };
         p.rect_filled(gutters, 0.0, gutter_bg);
         if let Some(bg) = bg {
             p.rect_filled(rect.with_min_x(gutters.right()), 0.0, bg);
         }
         let old_no = (!matches!(item, Item::New(_))).then_some(row.left).flatten().map(|l| l + 1);
         let new_no = (!matches!(item, Item::Old(_))).then_some(row.right).flatten().map(|l| l + 1);
-        paint_line_number(p, Rect::from_min_size(rect.min, vec2(gutter, rect.height())), old_no, pal.gutter_fg, st);
+        paint_line_number(p, Rect::from_min_size(rect.min, vec2(gutter, rect.height())), old_no, fg, st);
         paint_line_number(
             p,
             Rect::from_min_size(pos2(rect.left() + gutter, rect.top()), vec2(gutter, rect.height())),
             new_no,
-            pal.gutter_fg,
+            fg,
             st,
         );
         p.text(
@@ -462,11 +593,12 @@ impl DiffView {
                 continue;
             };
             let gutter_rect = Rect::from_min_size(cell.min, vec2(gutter, cell.height()));
-            p.rect_filled(gutter_rect, 0.0, if changed { gutter_bg } else { pal.gutter_bg });
+            let selected = self.selection.items.contains(&Item::Row(r));
+            p.rect_filled(gutter_rect, 0.0, if selected { pal.accent } else if changed { gutter_bg } else { pal.gutter_bg });
             if changed {
                 p.rect_filled(cell.with_min_x(gutter_rect.right()), 0.0, bg);
             }
-            paint_line_number(p, gutter_rect, Some(l + 1), pal.gutter_fg, st);
+            paint_line_number(p, gutter_rect, Some(l + 1), if selected { pal.bg } else { pal.gutter_fg }, st);
             let text_rect = cell.with_min_x(gutter_rect.right() + 8.0);
             let emph: &[std::ops::Range<usize>] = if changed { emph } else { &[] };
             paint_job(p, text_rect, line_job(doc.line(l), hl.line(l), emph, emph_bg, st), h_off, st);
@@ -488,6 +620,60 @@ mod tests {
             "new".into(),
             DiffOptions::default(),
         )
+    }
+
+    #[test]
+    fn pointer_drag_selects_a_replacement_and_the_header_stages_it() {
+        use egui::{Event, PointerButton};
+        let mut v = view("before\nremoved\nend\n", "before\ninserted\nend\n");
+        let ctx = egui::Context::default();
+        let mut settings = DiffSettings::default();
+        let mut frame = |v: &mut DiffView, events: Vec<Event>| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+                ..Default::default()
+            }, |ui| {
+                action = v.ui(ui, &mut settings, true, |_| {});
+            });
+            out.textures_delta.clear();
+            let mut positions = std::collections::HashMap::new();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    positions.insert(t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5);
+                }
+            }
+            (action, positions)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let (_, pos) = frame(&mut v, vec![]);
+        let (a, b) = (pos["removed"], pos["inserted"]);
+        frame(&mut v, vec![Event::PointerMoved(a), button(a, true)]);
+        assert_eq!(v.selection.items, HashSet::from([Item::Old(1)]));
+        frame(&mut v, vec![Event::PointerMoved(b)]);
+        let (_, pos) = frame(&mut v, vec![button(b, false)]);
+        assert_eq!(v.selection.items, HashSet::from([Item::Old(1), Item::New(1)]));
+        for (label, expected) in [("Stage Lines", Action::Stage), ("Discard Lines", Action::Discard)] {
+            let p = pos[label];
+            frame(&mut v, vec![Event::PointerMoved(p), button(p, true)]);
+            assert_eq!(frame(&mut v, vec![button(p, false)]).0, Some(expected));
+        }
+    }
+
+    #[test]
+    fn split_ranges_skip_context_and_allow_disjoint_changes() {
+        let mut v = view("one\nsame\nold\n", "two\nsame\nnew\nextra\n");
+        v.rebuild_items(&DiffSettings { unified: false, ..Default::default() });
+        v.start_selection(0, Modifiers::NONE);
+        v.start_selection(3, Modifiers::SHIFT);
+        assert_eq!(v.selection.items, HashSet::from([Item::Row(0), Item::Row(2), Item::Row(3)]));
+        v.start_selection(2, Modifiers::COMMAND);
+        assert_eq!(v.selection.items, HashSet::from([Item::Row(0), Item::Row(3)]));
+        v.rebuild_items(&DiffSettings::default());
+        assert!(!v.has_selection());
     }
 
     #[test]

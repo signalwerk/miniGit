@@ -11,6 +11,7 @@ pub struct TextDoc {
     /// Byte range of every line, without the line terminator.
     pub lines: Vec<Range<usize>>,
     pub binary: bool,
+    pub lossy: bool,
     pub size: usize,
 }
 
@@ -26,8 +27,10 @@ impl TextDoc {
             };
         }
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-        let text = String::from_utf8_lossy(bytes).into_owned();
-        let mut doc = Self::from_string(text);
+        let text = String::from_utf8_lossy(bytes);
+        let lossy = matches!(text, std::borrow::Cow::Owned(_));
+        let mut doc = Self::from_string(text.into_owned());
+        doc.lossy = lossy;
         doc.size = size;
         doc
     }
@@ -53,6 +56,7 @@ impl TextDoc {
             text,
             lines,
             binary: false,
+            lossy: false,
         }
     }
 

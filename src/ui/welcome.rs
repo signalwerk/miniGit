@@ -45,13 +45,25 @@ fn card(ui: &mut Ui, title: &str, text: &str, width: f32) -> egui::Response {
 
 pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: Option<&str>, intents: &mut Vec<Intent>) {
     let pal = crate::theme::palette(ui.ctx());
-    egui::Panel::left("saved-repositories")
+    egui::Panel::left(crate::ui::window_id(ui.ctx(), "saved-repositories"))
         .resizable(true)
         .default_size(300.0)
         .size_range(240.0..=480.0)
         .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::same(10)))
         .show(ui, |ui| {
-            ui.label(RichText::new("Repositories").size(16.0).strong());
+            ui.interact(ui.available_rect_before_wrap(), ui.make_persistent_id("repositories-background"), Sense::click())
+                .context_menu(|ui| {
+                    if ui.button("Add Repository…").clicked() {
+                        intents.push(Intent::PickProject);
+                    }
+                    if ui.button("Clone Repository…").clicked() {
+                        intents.push(Intent::CloneDialog);
+                    }
+                    if ui.button("New Repository…").clicked() {
+                        intents.push(Intent::PickInit);
+                    }
+                });
+            ui.add(egui::Label::new(RichText::new("Repositories").size(16.0).strong()).selectable(false));
             ui.add_space(8.0);
             if ui.button("+ Add Repository…").clicked() {
                 intents.push(Intent::PickProject);
@@ -138,11 +150,12 @@ pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: 
 fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents: &mut Vec<Intent>) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
     let exists = Path::new(path).is_dir();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(width, 40.0));
+    let response = ui.interact(rect, ui.make_persistent_id(("repository", path)), Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
-    let selected_id = egui::Id::new("overview-selected-repository");
+    let selected_id = super::window_id(ui.ctx(), "overview-selected-repository");
     let selected = ui.ctx().data(|data| data.get_temp::<String>(selected_id)).as_deref() == Some(path);
-    if selected || hovered {
+    if selected || hovered || response.context_menu_opened() {
         ui.painter().rect_filled(rect, 6.0, if selected { pal.accent_bg } else { pal.hover });
     }
     let name = Path::new(path).file_name().map_or(path.to_owned(), |n| n.to_string_lossy().into_owned());
@@ -168,10 +181,18 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents
         pal.text_dim,
     );
     response.context_menu(|ui| {
-        if ui.button("Open Repository").clicked() {
+        if ui.add_enabled(exists, egui::Button::new("Open Repository")).clicked() {
             intents.push(Intent::Open(PathBuf::from(path)));
             ui.close();
         }
+        let reveal = if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" };
+        if ui.add_enabled(exists, egui::Button::new(reveal)).clicked() {
+            intents.push(Intent::Reveal(Some(path.to_owned())));
+        }
+        if ui.button("Copy Path").clicked() {
+            intents.push(Intent::Copy(path.to_owned()));
+        }
+        ui.separator();
         if ui.button(if bookmarked { "Remove Repository…" } else { "Add to Repositories" }).clicked() {
             intents.push(if bookmarked { Intent::RemoveBookmark(path.to_owned()) } else { Intent::Bookmark(path.to_owned()) });
             ui.close();
@@ -188,7 +209,7 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents
     if response.clicked() && !removed {
         ui.ctx().data_mut(|data| data.insert_temp(selected_id, path.to_owned()));
     }
-    if !removed && (response.double_clicked() || (selected && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))) {
+    if !removed && (response.double_clicked() || (selected && !ui.ctx().text_edit_focused() && !crate::shortcuts::take(ui.ctx(), |cmd, _| cmd == crate::shortcuts::Command::OpenSelected).is_empty())) {
         intents.push(Intent::Open(PathBuf::from(path)));
     }
     response

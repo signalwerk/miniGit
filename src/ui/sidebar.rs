@@ -5,17 +5,19 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Layout, RichText, Sense, Ui, vec2};
 
 use crate::app::{Intent, View};
-use crate::git::parse::Branch;
+use crate::git::parse::{Branch, FileStatus};
 use crate::git::repo::Snapshot;
 
 /// A full-width row; returns its response for clicks and context menus.
-fn row(ui: &mut Ui, selected: bool, contents: impl FnOnce(&mut Ui)) -> egui::Response {
-    row_with_sense(ui, selected, Sense::click(), contents)
+fn row(ui: &mut Ui, key: &str, selected: bool, contents: impl FnOnce(&mut Ui)) -> egui::Response {
+    row_with_sense(ui, key, selected, Sense::click(), contents)
 }
 
-fn row_with_sense(ui: &mut Ui, selected: bool, sense: Sense, contents: impl FnOnce(&mut Ui)) -> egui::Response {
+fn row_with_sense(ui: &mut Ui, key: &str, selected: bool, sense: Sense, contents: impl FnOnce(&mut Ui)) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), sense);
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 22.0));
+    // Keep an open menu attached to its ref even when a refresh reorders the list.
+    let response = ui.interact(rect, ui.make_persistent_id(("sidebar-row", key)), sense);
     if selected {
         ui.painter().rect_filled(rect, 4.0, pal.accent_bg);
     } else if response.hovered() || response.context_menu_opened() {
@@ -27,6 +29,7 @@ fn row_with_sense(ui: &mut Ui, selected: bool, sense: Sense, contents: impl FnOn
             .layout(Layout::left_to_right(Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 6.0;
+    child.style_mut().interaction.selectable_labels = false;
     contents(&mut child);
     response
 }
@@ -57,7 +60,7 @@ fn branch_drag(ui: &mut Ui, response: &egui::Response, branch: &Branch, root: &P
 
 fn nav(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
-    row(ui, selected, |ui| {
+    row(ui, label, selected, |ui| {
         let color = if selected { pal.accent } else { pal.text };
         ui.label(RichText::new(label).strong().color(color));
         if let Some(n) = count.filter(|n| *n > 0) {
@@ -68,18 +71,58 @@ fn nav(ui: &mut Ui, label: &str, count: Option<usize>, selected: bool) -> egui::
     })
 }
 
-fn section(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&mut Ui)) {
+fn section(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&mut Ui)) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
     egui::CollapsingHeader::new(RichText::new(format!("{title}  ·  {count}")).size(12.0).strong().color(pal.text_dim))
         .id_salt(title)
         .default_open(true)
-        .show(ui, add);
+        .show(ui, add).header_response
+}
+
+fn header_menu(header: &egui::Response, actions: impl FnOnce(&mut Ui)) {
+    header.context_menu(|ui| {
+        actions(ui);
+        if let Some(mut state) = egui::collapsing_header::CollapsingState::load(ui.ctx(), header.id) {
+            ui.separator();
+            if ui.button(if state.is_open() { "Collapse" } else { "Expand" }).clicked() {
+                state.toggle(ui);
+                state.store(ui.ctx());
+            }
+        }
+    });
+}
+
+fn folder_menu(header: &egui::Response, path: &str) {
+    header_menu(header, |ui| {
+        if ui.button("Copy Folder Path").clicked() {
+            ui.ctx().copy_text(path.to_owned());
+        }
+    });
+}
+
+fn repository_menu(ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
+    if ui.button("New Branch…").clicked() {
+        intents.push(Intent::NewBranch { start: None });
+    }
+    if ui.add_enabled(!snap.head.unborn(), egui::Button::new("New Tag…")).clicked() {
+        intents.push(Intent::NewTag { target: None });
+    }
+    if ui.button("Add Remote…").clicked() {
+        intents.push(Intent::AddRemote);
+    }
+    ui.separator();
+    if ui.button("Refresh").clicked() {
+        intents.push(Intent::Refresh);
+    }
+    if ui.button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }).clicked() {
+        intents.push(Intent::Reveal(None));
+    }
 }
 
 /// Group slash-separated names visually; actions always use the original ref object.
 fn ref_tree(ui: &mut Ui, id: &str, root: &Path, names: &[&str], mut entry: impl FnMut(&mut Ui, usize, &str)) {
     ui.push_id(root, |ui| {
-        super::files::show(ui, id, true, names, |ui, index, _| {
+        super::files::show_with_folder_menu(ui, id, names, folder_menu, |ui, index| {
             entry(ui, index, super::split_path(names[index]).0);
         });
     });
@@ -88,19 +131,36 @@ fn ref_tree(ui: &mut Ui, id: &str, root: &Path, names: &[&str], mut entry: impl 
 pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Option<&str>, intents: &mut Vec<Intent>) {
     let pal = crate::theme::palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 1.0;
-    let changes = snap.files.len();
-    if nav(ui, "Changes", Some(changes), view == View::Changes)
-        .on_hover_text(format!("Stage and commit  ({}1)", super::cmd()))
-        .clicked()
-    {
+    // Register the background first so rows and headers own the click over their contents.
+    ui.interact(ui.available_rect_before_wrap(), ui.make_persistent_id(("sidebar-background", root)), Sense::click())
+        .context_menu(|ui| repository_menu(ui, snap, intents));
+    let changes = nav(ui, "Changes", Some(snap.files.len()), view == View::Changes)
+        .on_hover_text(crate::shortcuts::current(ui.ctx()).0.tip(crate::shortcuts::Command::Menu(crate::platform::Action::ShowChanges), "Stage and commit"));
+    if changes.clicked() {
         intents.push(Intent::ShowView(View::Changes));
     }
+    changes.context_menu(|ui| {
+        if ui.button("Show Changes").clicked() {
+            intents.push(Intent::ShowView(View::Changes));
+        }
+        if ui.button("Refresh").clicked() {
+            intents.push(Intent::Refresh);
+        }
+        ui.separator();
+        let resolved = snap.conflicts().next().is_none();
+        if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::unstaged), egui::Button::new("Stage All")).clicked() {
+            intents.push(Intent::StageAll);
+        }
+        if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::staged), egui::Button::new("Unstage All")).clicked() {
+            intents.push(Intent::UnstageAll);
+        }
+    });
     ui.add_space(10.0);
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let current = snap.current_branch().unwrap_or("HEAD").to_owned();
         let locals: Vec<&Branch> = snap.local_branches().collect();
-        section(ui, "Branches", locals.len(), |ui| {
+        let header = section(ui, "Branches", locals.len(), |ui| {
             if locals.is_empty() {
                 ui.label(RichText::new(if snap.head.unborn() { "No commits yet" } else { "None" }).color(pal.text_dim));
             }
@@ -110,7 +170,7 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 let reference = format!("refs/heads/{}", b.name);
                 let selected = view == View::History && history_ref == Some(reference.as_str());
                 let sense = if b.head { Sense::click() } else { Sense::click_and_drag() };
-                let r = row_with_sense(ui, selected, sense, |ui| {
+                let r = row_with_sense(ui, &reference, selected, sense, |ui| {
                     let (mark, color) = if b.head { ("●", pal.accent) } else { (" ", pal.text) };
                     ui.label(RichText::new(mark).size(9.0).color(pal.accent));
                     let mut name = RichText::new(label).color(color);
@@ -135,9 +195,12 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 if r.double_clicked() && !b.head {
                     intents.push(Intent::Checkout(b.name.clone()));
                 } else if r.clicked() {
-                    intents.push(Intent::ShowHistoryRef(Some(reference)));
+                    intents.push(Intent::ShowHistoryRef(Some(reference.clone())));
                 }
                 r.context_menu(|ui| {
+                    if ui.button("Show History").clicked() {
+                        intents.push(Intent::ShowHistoryRef(Some(reference)));
+                    }
                     if ui.add_enabled(!b.head, egui::Button::new("Check Out")).clicked() {
                         intents.push(Intent::Checkout(b.name.clone()));
                     }
@@ -171,17 +234,22 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 intents.push(Intent::NewBranch { start: None });
             }
         });
+        header_menu(&header, |ui| {
+            if ui.button("New Branch…").clicked() {
+                intents.push(Intent::NewBranch { start: None });
+            }
+        });
         ui.add_space(8.0);
 
         let remotes: Vec<&Branch> = snap.remote_branches().collect();
         if !remotes.is_empty() {
-            section(ui, "Remote branches", remotes.len(), |ui| {
+            let header = section(ui, "Remote branches", remotes.len(), |ui| {
                 let names: Vec<&str> = remotes.iter().map(|b| b.name.as_str()).collect();
                 ref_tree(ui, "remote-branches", root, &names, |ui, index, label| {
                     let b = remotes[index];
                     let reference = format!("refs/remotes/{}", b.name);
                     let selected = view == View::History && history_ref == Some(reference.as_str());
-                    let r = row_with_sense(ui, selected, Sense::click_and_drag(), |ui| {
+                    let r = row_with_sense(ui, &reference, selected, Sense::click_and_drag(), |ui| {
                         ui.add(egui::Label::new(RichText::new(label).color(pal.text)).truncate().selectable(false));
                     })
                     .on_hover_text(format!("{}\n{}\n{}\nClick to view history. Double-click to check out.\nDrag onto the current branch to merge.", b.name, b.subject, b.oid));
@@ -189,9 +257,12 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                     if r.double_clicked() {
                         intents.push(Intent::CheckoutRemote(b.clone()));
                     } else if r.clicked() {
-                        intents.push(Intent::ShowHistoryRef(Some(reference)));
+                        intents.push(Intent::ShowHistoryRef(Some(reference.clone())));
                     }
                     r.context_menu(|ui| {
+                        if ui.button("Show History").clicked() {
+                            intents.push(Intent::ShowHistoryRef(Some(reference)));
+                        }
                         if ui.button("Check Out as Local Branch").clicked() {
                             intents.push(Intent::CheckoutRemote(b.clone()));
                         }
@@ -211,10 +282,15 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                     });
                 });
             });
+            header_menu(&header, |ui| {
+                if ui.add_enabled(!snap.remotes.is_empty(), egui::Button::new("Fetch All Remotes")).clicked() {
+                    intents.push(Intent::Fetch);
+                }
+            });
             ui.add_space(8.0);
         }
 
-        section(ui, "Tags", snap.tags.len(), |ui| {
+        let header = section(ui, "Tags", snap.tags.len(), |ui| {
             if snap.tags.is_empty() {
                 ui.label(RichText::new("None").color(pal.text_dim));
             }
@@ -223,7 +299,7 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 let t = &snap.tags[index];
                 let reference = format!("refs/tags/{}", t.name);
                 let selected = view == View::History && history_ref == Some(reference.as_str());
-                let r = row(ui, selected, |ui| {
+                let r = row(ui, &reference, selected, |ui| {
                     ui.label(RichText::new("⚑").size(11.0).color(pal.text_dim));
                     ui.add(egui::Label::new(RichText::new(label).color(pal.text)).truncate().selectable(false));
                 })
@@ -235,9 +311,12 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                     if t.annotated { "annotated" } else { "lightweight" }
                 ));
                 if r.clicked() {
-                    intents.push(Intent::ShowHistoryRef(Some(reference)));
+                    intents.push(Intent::ShowHistoryRef(Some(reference.clone())));
                 }
                 r.context_menu(|ui| {
+                    if ui.button("Show History").clicked() {
+                        intents.push(Intent::ShowHistoryRef(Some(reference)));
+                    }
                     if ui.add_enabled(!snap.remotes.is_empty(), egui::Button::new("Push Tag")).clicked() {
                         intents.push(Intent::PushTag(t.name.clone()));
                     }
@@ -264,11 +343,19 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 intents.push(Intent::NewTag { target: None });
             }
         });
+        header_menu(&header, |ui| {
+            if ui.add_enabled(!snap.head.unborn(), egui::Button::new("New Tag…")).clicked() {
+                intents.push(Intent::NewTag { target: None });
+            }
+            if ui.add_enabled(!snap.tags.is_empty() && !snap.remotes.is_empty(), egui::Button::new("Push All Tags")).clicked() {
+                intents.push(Intent::PushAllTags);
+            }
+        });
         ui.add_space(8.0);
 
-        section(ui, "Remotes", snap.remotes.len(), |ui| {
+        let header = section(ui, "Remotes", snap.remotes.len(), |ui| {
             for remote in &snap.remotes {
-                let r = row(ui, false, |ui| {
+                let r = row(ui, &remote.name, false, |ui| {
                     ui.label(RichText::new(&remote.name).color(pal.text));
                     ui.add(
                         egui::Label::new(RichText::new(crate::git::redact(&remote.url)).size(11.0).color(pal.text_dim))
@@ -278,9 +365,17 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 })
                 .on_hover_text(crate::git::redact(&remote.url));
                 r.context_menu(|ui| {
+                    if ui.button("Edit Remote URL…").clicked() {
+                        intents.push(Intent::EditRemote(remote.clone()));
+                    }
+                    ui.separator();
+                    if ui.button("Copy Name").clicked() {
+                        intents.push(Intent::Copy(remote.name.clone()));
+                    }
                     if ui.button("Copy URL").clicked() {
                         intents.push(Intent::Copy(remote.url.clone()));
                     }
+                    ui.separator();
                     if ui.button(RichText::new("Remove…").color(pal.del_fg)).clicked() {
                         intents.push(Intent::RemoveRemote(remote.name.clone()));
                     }
@@ -289,6 +384,14 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
             ui.add_space(2.0);
             if ui.small_button("+ Add Remote…").clicked() {
                 intents.push(Intent::AddRemote);
+            }
+        });
+        header_menu(&header, |ui| {
+            if ui.button("Add Remote…").clicked() {
+                intents.push(Intent::AddRemote);
+            }
+            if ui.add_enabled(!snap.remotes.is_empty(), egui::Button::new("Fetch All Remotes")).clicked() {
+                intents.push(Intent::Fetch);
             }
         });
     });
@@ -343,7 +446,7 @@ mod tests {
                 rects.clear();
                 for b in branches {
                     let sense = if b.head { Sense::click() } else { Sense::click_and_drag() };
-                    let response = row_with_sense(ui, false, sense, |ui| { ui.add(egui::Label::new(&b.name).selectable(false)); });
+                    let response = row_with_sense(ui, &b.name, false, sense, |ui| { ui.add(egui::Label::new(&b.name).selectable(false)); });
                     branch_drag(ui, &response, b, Path::new("/repo"), &mut intents);
                     rects.push(response.rect);
                 }
@@ -439,6 +542,64 @@ mod tests {
             draw(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
             let (_, intents) = draw(vec![button(pos, false)]);
             assert!(matches!(intents.as_slice(), [Intent::ShowHistoryRef(Some(selected))] if selected == reference));
+        }
+    }
+
+    #[test]
+    fn right_click_opens_only_the_target_menu_and_waits_for_a_choice() {
+        let snap = Snapshot {
+            head: crate::git::parse::Head::default(), files: Vec::new(), unchanged: Vec::new(),
+            branches: vec![branch("main", true), branch("feature/api/login", false), branch("feature/web/login", false)],
+            tags: Vec::new(), remotes: vec![crate::git::parse::Remote { name: "upstream".into(), url: "../old repo".into() }],
+            state: crate::git::repo::RepoState::Normal, log: Vec::new(),
+            history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+        };
+        for (target, item) in [
+            ("login", "Show History"), ("web", "Collapse"), ("Branches", "New Branch…"),
+            ("Changes", "Show Changes"), ("upstream", "Edit Remote URL…"), ("", "Add Remote…"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut draw = |events| {
+                time += 0.2;
+                let mut intents = Vec::new();
+                let input = egui::RawInput { events, time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 840.0))),
+                    ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::Panel::left("sidebar").default_size(230.0).show(ui, |ui| {
+                        super::ui(ui, &snap, View::Changes, Path::new("/repo"), None, &mut intents);
+                    });
+                });
+                output.textures_delta.clear();
+                let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), egui::Rect::from_min_size(t.pos, t.galley.size()).center())),
+                    _ => None,
+                }).collect();
+                (labels, intents)
+            };
+            let (labels, _) = draw(vec![]);
+            let pos = if target.is_empty() { egui::pos2(60.0, 700.0) } else {
+                labels.iter().rev().find(|(text, _)| text.starts_with(target)).unwrap().1
+            };
+            for pressed in [true, false] {
+                let right = egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary,
+                    pressed, modifiers: egui::Modifiers::NONE };
+                assert!(draw(vec![egui::Event::PointerMoved(pos), right]).1.is_empty());
+            }
+            let (labels, _) = draw(vec![]);
+            let choice = labels.iter().find(|(text, _)| text == item)
+                .unwrap_or_else(|| panic!("Missing {item} on {target}: {labels:?}")).1;
+            draw(vec![egui::Event::PointerMoved(choice), button(choice, true)]);
+            let (_, intents) = draw(vec![button(choice, false)]);
+            match target {
+                "login" => assert!(matches!(intents.as_slice(), [Intent::ShowHistoryRef(Some(name))] if name == "refs/heads/feature/web/login")),
+                "web" => assert_eq!(draw(vec![]).0.iter().filter(|(text, _)| text == "login").count(), 1),
+                "Branches" => assert!(matches!(intents.as_slice(), [Intent::NewBranch { start: None }])),
+                "Changes" => assert!(matches!(intents.as_slice(), [Intent::ShowView(View::Changes)])),
+                "upstream" => assert!(matches!(intents.as_slice(), [Intent::EditRemote(r)] if r == &snap.remotes[0])),
+                _ => assert!(matches!(intents.as_slice(), [Intent::AddRemote])),
+            }
         }
     }
 

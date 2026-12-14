@@ -6,10 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
-use egui::{Align, Key, Layout, Margin, Modifiers, RichText, Stroke, Ui, ViewportCommand};
+use egui::{Align, Key, Layout, Margin, RichText, Stroke, Ui, ViewportCommand};
 
 use crate::askpass::{AskPass, Prompt, PromptKind};
-use crate::git::parse::{Branch, ChangedFile, FileStatus, Kind};
+use crate::git::lines;
+use crate::git::parse::{Branch, ChangedFile, FileStatus, Kind, Remote};
 use crate::git::repo::{self, CommitDetail, HistoryScope, PullMode, PushOptions, RepoState, Resolution, Snapshot, Source};
 use crate::git::{AskPassEnv, Git, GitError};
 use crate::platform::{self, Action};
@@ -18,9 +19,13 @@ use crate::theme::{self, ThemeChoice};
 use crate::tools::{self, Tool, ToolFiles};
 use crate::ui::diff_view::DiffView;
 use crate::ui::dialogs::{self, Dialog, DialogResult};
-use crate::ui::{self as widgets, DiffSettings, cmd, shift};
+use crate::ui::{self as widgets, DiffSettings};
+use crate::shortcuts::{self, Bindings, Command};
 use crate::update::{State as UpdateState, Updater};
 use crate::worker::{After, DiffData, Done, Worker};
+
+mod windows;
+pub use windows::Windows;
 
 pub const WEBSITE: &str = "https://minigit.signalwerk.ch/";
 const LOG_LIMIT: usize = 1000;
@@ -29,6 +34,7 @@ const LOG_LIMIT: usize = 1000;
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    pub bindings: Bindings,
     pub recent: Vec<String>,
     pub projects: Vec<String>,
     pub last_repo: Option<String>,
@@ -54,6 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            bindings: Bindings::default(),
             recent: Vec::new(),
             projects: Vec::new(),
             last_repo: None,
@@ -139,11 +146,13 @@ impl Selection {
 #[derive(Clone, Debug)]
 pub enum Intent {
     Select(Selection),
+    ClearFileSelection,
     Stage(Vec<String>),
     StageAll,
     Unstage(Vec<String>),
     UnstageAll,
     Discard(FileStatus),
+    EditLines(Box<lines::Edit>),
     Resolve(FileStatus, Resolution),
     MergeTool(FileStatus),
     ExternalDiff(Selection),
@@ -169,6 +178,7 @@ pub enum Intent {
     PushAllTags,
     DeleteRemoteTag(String),
     AddRemote,
+    EditRemote(Remote),
     RemoveRemote(String),
     SelectCommit(String),
     ShowView(View),
@@ -203,6 +213,7 @@ pub enum Op {
     Merge { rev: String, no_ff: bool },
     CreateTag { name: String, target: Option<String>, message: String, push: bool },
     AddRemote { name: String, url: String },
+    EditRemote { remote: Remote, url: String },
 }
 
 pub struct Repo {
@@ -212,6 +223,7 @@ pub struct Repo {
     pub load_error: Option<GitError>,
     pub view: View,
     pub selection: Option<Selection>,
+    file_selection_cleared: bool,
     pub diff: Option<DiffView>,
     pub diff_generation: u64,
     pub diff_error: Option<String>,
@@ -236,6 +248,7 @@ impl Repo {
             load_error: None,
             view: View::Changes,
             selection: None,
+            file_selection_cleared: false,
             diff: None,
             diff_generation: 0,
             diff_error: None,
@@ -317,6 +330,8 @@ impl Wake for RepaintWake {
 
 /// Editable copies of values that are only applied on demand.
 pub struct PrefsState {
+    pub tab: dialogs::Tab,
+    pub editor: widgets::shortcut_editor::Editor,
     pub name: String,
     pub email: String,
     pub identity_saved: (String, String),
@@ -327,7 +342,6 @@ pub struct MiniGitApp {
     pub settings: Settings,
     projects: Option<crate::projects::Projects>,
     session: Option<crate::session::Session>,
-    session_poll: std::time::Instant,
     git: Git,
     worker: Worker,
     askpass: Option<AskPass>,
@@ -336,7 +350,6 @@ pub struct MiniGitApp {
     prompt: Option<PromptState>,
     prefs: Option<PrefsState>,
     about_open: bool,
-    shortcuts_open: bool,
     updater: Updater,
     manual_check: bool,
     restart: Option<PathBuf>,
@@ -349,16 +362,16 @@ pub struct MiniGitApp {
 }
 
 impl MiniGitApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, overview: bool, session: Option<crate::session::Session>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        platform::set_context(&ctx);
-        #[cfg(target_os = "macos")]
-        platform::menu::install();
-        install_fonts(&ctx);
-        theme::install(&ctx);
-        let mut settings: Settings =
-            session.as_ref().map(|s| s.settings.clone())
-                .or_else(|| cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY))).unwrap_or_default();
+    fn new(
+        ctx: &egui::Context,
+        open: Option<PathBuf>,
+        overview: bool,
+        session: Option<crate::session::Session>,
+        fallback: Settings,
+        projects: Option<crate::projects::Projects>,
+        updater: Updater,
+    ) -> Self {
+        let mut settings = session.as_ref().map(|s| s.settings.clone()).unwrap_or(fallback);
         if let Some(session) = &session {
             settings.files = session.window.files.clone();
             if session.restored {
@@ -367,14 +380,12 @@ impl MiniGitApp {
                 settings.log_open = session.window.log_open;
             }
         }
-        let projects = crate::projects::Projects::user_preferences();
         if let Some(store) = &projects {
             match store.migrate(&settings.projects) {
                 Ok(saved) => settings.projects = saved,
                 Err(e) => log::warn!("Could not load repositories: {e}"),
             }
         }
-        settings.theme.apply(&ctx);
         let askpass = AskPass::start(ctx.clone());
         let env = askpass.as_ref().and_then(|a| {
             Some(AskPassEnv { exe: std::env::current_exe().ok()?, socket: a.socket.clone() })
@@ -390,7 +401,6 @@ impl MiniGitApp {
             settings,
             projects,
             session,
-            session_poll: std::time::Instant::now(),
             git,
             worker: Worker::new(ctx.clone()),
             askpass,
@@ -399,8 +409,7 @@ impl MiniGitApp {
             prompt: None,
             prefs: None,
             about_open: false,
-            shortcuts_open: false,
-            updater: Updater::new(),
+            updater,
             manual_check: false,
             restart: None,
             status: None,
@@ -410,9 +419,6 @@ impl MiniGitApp {
             title: String::new(),
             ctx: ctx.clone(),
         };
-        if app.settings.auto_update {
-            app.updater.check(&ctx);
-        }
         let restored = app.session.as_ref().filter(|s| s.restored).map(|s| s.window.clone());
         let start = open.or_else(|| {
             if overview || restored.is_some() { return None; }
@@ -437,6 +443,7 @@ impl MiniGitApp {
                 }
             }
             Ok("preferences") => app.open_prefs(),
+            Ok("shortcuts") => app.action(Action::Shortcuts, ctx),
             Ok("clone") => app.apply(Intent::CloneDialog),
             _ => {}
         }
@@ -749,6 +756,7 @@ impl MiniGitApp {
                 .or_else(|| (self.settings.files.show_unchanged && snap.unchanged.iter().any(|p| p == sel.path()))
                     .then(|| Selection::Unchanged(sel.path().to_owned())))
                 .or_else(|| first_change(snap)),
+            None if repo.file_selection_cleared => None,
             None => first_change(snap),
         };
         match next {
@@ -790,6 +798,7 @@ impl MiniGitApp {
             }
         };
         let same_selection = repo.selection.as_ref() == Some(&sel);
+        repo.file_selection_cleared = false;
         if !same_selection {
             repo.diff = None;
         }
@@ -838,6 +847,33 @@ impl MiniGitApp {
         let unborn = snap.as_ref().is_some_and(|s| s.head.unborn());
         match intent {
             Intent::Select(sel) => self.select(sel),
+            Intent::ClearFileSelection => {
+                if let Some(repo) = &mut self.repo {
+                    repo.selection = None;
+                    repo.file_selection_cleared = true;
+                    repo.diff_generation += 1;
+                    repo.diff = None;
+                    repo.diff_error = None;
+                }
+            }
+            Intent::EditLines(edit) if edit.action == lines::Action::Stage => {
+                self.run("Staging lines", After::Refresh, move |g, r| edit.apply(g, r))
+            }
+            Intent::EditLines(edit) => {
+                let message = if edit.deletes_file() {
+                    format!("Discarding all lines will delete the untracked file {}. This cannot be undone.", edit.path)
+                } else {
+                    let unit = if edit.count == 1 { "line" } else { "lines" };
+                    format!("Discard {} selected {unit} in {}? This cannot be undone.", edit.count, edit.path)
+                };
+                self.confirm(
+                    "Discard selected lines?",
+                    message,
+                    "Discard Lines",
+                    true,
+                    Intent::Confirmed(Box::new(Intent::EditLines(edit))),
+                );
+            }
             Intent::Stage(paths) => self.run("Staging", After::Refresh, move |g, r| repo::stage(g, r, &paths)),
             Intent::StageAll => self.run("Staging", After::Refresh, repo::stage_all),
             Intent::Unstage(paths) => {
@@ -1020,6 +1056,9 @@ impl MiniGitApp {
                 let name = if snap.as_ref().is_some_and(|s| s.remotes.is_empty()) { "origin" } else { "" };
                 self.dialog = Some(Dialog::AddRemote { name: name.into(), url: String::new(), focus: true });
             }
+            Intent::EditRemote(remote) => {
+                self.dialog = Some(Dialog::EditRemote { url: remote.url.clone(), remote, focus: true, reveal: false });
+            }
             Intent::RemoveRemote(name) => self.confirm(
                 "Remove remote?",
                 format!("Remove the remote {name} and its remote-tracking branches from this repository? Nothing on the server changes."),
@@ -1085,6 +1124,8 @@ impl MiniGitApp {
                 if let Some(repo) = &self.repo {
                     let target = path.map_or_else(|| repo.root.clone(), |p| repo.root.join(p));
                     reveal(&target);
+                } else if let Some(path) = path {
+                    reveal(Path::new(&path));
                 }
             }
             Intent::Copy(text) => {
@@ -1110,6 +1151,7 @@ impl MiniGitApp {
                 });
             }
             Intent::Discard(file) => self.run("Discard", After::Refresh, move |g, r| repo::discard(g, r, &file)),
+            Intent::EditLines(edit) => self.run("Discarding lines", After::Refresh, move |g, r| edit.apply(g, r)),
             Intent::AbortOp => {
                 let Some(state) = snap.map(|s| s.state) else { return };
                 self.run("Abort", After::Committed, move |g, r| repo::abort(g, r, state));
@@ -1174,6 +1216,9 @@ impl MiniGitApp {
             }
             Op::AddRemote { name, url } => {
                 self.run("Add remote", After::Refresh, move |g, r| repo::add_remote(g, r, &name, &url))
+            }
+            Op::EditRemote { remote, url } => {
+                self.run("Edit remote URL", After::Refresh, move |g, r| repo::set_remote_url(g, r, &remote, &url))
             }
         }
     }
@@ -1382,21 +1427,8 @@ impl MiniGitApp {
                 self.updater.check(ctx);
                 None
             }
-            Action::Quit => {
-                self.checkpoint_session();
-                if let Some(session) = &self.session && let Err(e) = session.quit() {
-                    self.notify_error(&format!("Could not save session: {e}"));
-                    return;
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                None
-            }
-            Action::NewWindow => {
-                self.checkpoint_session();
-                if let Some(session) = &self.session && let Err(e) = session.save_settings(&self.settings) {
-                    log::warn!("Could not save preferences: {e}");
-                }
-                if let Err(e) = spawn_window(None) { self.notify_error(&format!("Could not open a new window: {e}")); }
+            Action::Quit | Action::NewWindow | Action::Reopen => {
+                platform::push_action(action);
                 None
             }
             Action::OpenRepo => Some(Intent::PickOpen),
@@ -1421,16 +1453,17 @@ impl MiniGitApp {
             Action::NewTag if has_repo => Some(Intent::NewTag { target: None }),
             Action::Reveal if has_repo => Some(Intent::Reveal(None)),
             Action::Shortcuts => {
-                self.shortcuts_open = true;
+                self.open_prefs();
+                self.prefs.as_mut().unwrap().tab = dialogs::Tab::Shortcuts;
+                None
+            }
+            #[cfg(target_os = "macos")]
+            Action::Hide | Action::HideOthers | Action::Minimize => {
+                platform::menu::window_action(action);
                 None
             }
             Action::Website => {
                 ctx.open_url(egui::OpenUrl::new_tab(WEBSITE));
-                None
-            }
-            Action::Reopen => {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
                 None
             }
             _ => None,
@@ -1441,55 +1474,42 @@ impl MiniGitApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let blocked = self.dialog.is_some() || self.prefs.is_some() || self.about_open || self.prompt.is_some()
+            || egui::Popup::is_any_open(ctx);
+        if let Some(prefs) = &mut self.prefs && self.prompt.is_none() && self.dialog.is_none() {
+            prefs.editor.capture(ctx, &mut self.settings.bindings);
+        }
+        self.settings.bindings.publish(ctx, blocked);
         let mut out = Vec::new();
-        // Cmd+Enter commits even while either commit field has focus.
-        let commit = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-        if commit && self.repo.as_ref().is_some_and(|r| r.view == View::Changes) && self.dialog.is_none() {
-            let stage_all = self
-                .repo
-                .as_ref()
-                .and_then(|r| r.snap.as_ref())
-                .is_some_and(|s| !s.files.iter().any(FileStatus::staged));
-            self.apply(Intent::Commit { stage_all });
-        }
-        // On macOS the native menu owns these key equivalents.
-        if cfg!(target_os = "macos") {
-            return out;
-        }
-        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
-        ctx.input_mut(|i| {
-            // Shifted shortcuts first: plain Command patterns ignore Shift.
-            for (mods, key, action) in [
-                (cs, Key::O, Action::CloneRepo),
-                (cs, Key::N, Action::InitRepo),
-                (cs, Key::F, Action::Fetch),
-                (cs, Key::L, Action::Pull),
-                (cs, Key::P, Action::Push),
-                (cs, Key::B, Action::NewBranch),
-                (cs, Key::M, Action::Merge),
-                (cs, Key::T, Action::NewTag),
-                (cs, Key::R, Action::Reveal),
-                (Modifiers::COMMAND, Key::O, Action::OpenRepo),
-                (Modifiers::COMMAND, Key::N, Action::NewWindow),
-                (Modifiers::COMMAND, Key::W, Action::CloseRepo),
-                (Modifiers::COMMAND, Key::R, Action::Refresh),
-                (Modifiers::COMMAND, Key::Num1, Action::ShowChanges),
-                (Modifiers::COMMAND, Key::Num2, Action::ShowHistory),
-                (Modifiers::COMMAND, Key::L, Action::ToggleLog),
-                (Modifiers::COMMAND, Key::Comma, Action::Preferences),
-                (Modifiers::COMMAND, Key::Q, Action::Quit),
-            ] {
-                if i.consume_key(mods, key) {
-                    out.push(action);
-                }
-            }
+        let typing = ctx.text_edit_focused();
+        let actions = shortcuts::take(ctx, |command, mods| {
+            matches!(command, Command::Menu(_) | Command::Commit) && (!typing || mods.command || mods.ctrl)
         });
+        for (command, repeat) in actions {
+            if repeat { continue; }
+            match command {
+                Command::Menu(action) => out.push(action),
+                Command::Commit if self.repo.as_ref().is_some_and(|r| r.view == View::Changes) => {
+                    let stage_all = self.repo.as_ref().and_then(|r| r.snap.as_ref())
+                        .is_some_and(|s| !s.files.iter().any(FileStatus::staged));
+                    self.apply(Intent::Commit { stage_all });
+                }
+                _ => {}
+            }
+        }
         out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_menu(&self) {
+        platform::menu::sync(&self.settings.bindings, self.prefs.as_ref().is_some_and(|p| p.editor.recording()));
     }
 
     fn open_prefs(&mut self) {
         let (name, email) = repo::identity(&self.git);
         self.prefs = Some(PrefsState {
+            tab: dialogs::Tab::General,
+            editor: Default::default(),
             identity_saved: (name.clone(), email.clone()),
             name,
             email,
@@ -1503,7 +1523,7 @@ impl MiniGitApp {
     fn toolbar(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let pal = theme::palette(ui.ctx());
         let frame = egui::Frame::new().fill(pal.toolbar).inner_margin(Margin::symmetric(10, 7));
-        egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
+        egui::Panel::top(crate::ui::window_id(ui.ctx(), "toolbar")).frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(snap) = self.repo.as_ref().and_then(|r| r.snap.clone()) {
                     self.repo_buttons(ui, &snap, intents);
@@ -1517,87 +1537,77 @@ impl MiniGitApp {
     }
 
     fn repo_buttons(&mut self, ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
+        let tip = |action, description: &str| self.settings.bindings.tip(Command::Menu(action), description);
+        let busy = self.worker.pending() > 0;
+        let has_remote = !snap.remotes.is_empty();
+        if ui
+            .add_enabled(has_remote && !busy, egui::Button::new("⟳ Fetch"))
+            .on_hover_text(tip(Action::Fetch, "Download new commits from all remotes"))
+            .clicked()
         {
+            intents.push(Intent::Fetch);
+        }
+        let behind = snap.head.behind;
+        let pull = if behind > 0 { format!("↓ Pull {behind}") } else { "↓ Pull".into() };
+        if ui
+            .add_enabled(snap.head.upstream.is_some() && !busy, egui::Button::new(pull))
+            .on_hover_text(tip(Action::Pull, &format!("Get and merge commits from {}", snap.head.upstream.as_deref().unwrap_or("the upstream branch"))))
+            .clicked()
+        {
+            intents.push(Intent::Pull);
+        }
+        let ahead = snap.head.ahead;
+        let push_label = match (&snap.head.upstream, ahead) {
+            (None, _) => "↑ Publish".to_owned(),
+            (Some(_), 0) => "↑ Push".to_owned(),
+            (Some(_), n) => format!("↑ Push {n}"),
+        };
+        let can_push = has_remote && snap.head.branch.is_some() && !snap.head.unborn() && !busy;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            if ui
+                .add_enabled(can_push, egui::Button::new(push_label))
+                .on_hover_text(tip(Action::Push, "Upload your commits"))
+                .clicked()
             {
-                branch_menu(ui, snap, intents);
-                ui.add_space(8.0);
-                let busy = self.worker.pending() > 0;
-                let has_remote = !snap.remotes.is_empty();
-                if ui
-                    .add_enabled(has_remote && !busy, egui::Button::new("⟳ Fetch"))
-                    .on_hover_text(format!("Download new commits from all remotes  ({}{}F)", cmd(), shift()))
-                    .clicked()
-                {
-                    intents.push(Intent::Fetch);
-                }
-                let behind = snap.head.behind;
-                let pull = if behind > 0 { format!("↓ Pull {behind}") } else { "↓ Pull".into() };
-                if ui
-                    .add_enabled(snap.head.upstream.is_some() && !busy, egui::Button::new(pull))
-                    .on_hover_text(format!(
-                        "Get and merge commits from {}  ({}{}L)",
-                        snap.head.upstream.as_deref().unwrap_or("the upstream branch"),
-                        cmd(),
-                        shift()
-                    ))
-                    .clicked()
-                {
-                    intents.push(Intent::Pull);
-                }
-                let ahead = snap.head.ahead;
-                let push_label = match (&snap.head.upstream, ahead) {
-                    (None, _) => "↑ Publish".to_owned(),
-                    (Some(_), 0) => "↑ Push".to_owned(),
-                    (Some(_), n) => format!("↑ Push {n}"),
-                };
-                let can_push = has_remote && snap.head.branch.is_some() && !snap.head.unborn() && !busy;
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 1.0;
-                    if ui
-                        .add_enabled(can_push, egui::Button::new(push_label))
-                        .on_hover_text(format!("Upload your commits  ({}{}P)", cmd(), shift()))
-                        .clicked()
-                    {
-                        intents.push(Intent::Push(PushOptions::default()));
-                    }
-                    ui.add_enabled_ui(can_push, |ui| {
-                        ui.menu_button("▾", |ui| {
-                            if ui.button("Push with tags").clicked() {
-                                intents.push(Intent::Push(PushOptions { tags: true, force_with_lease: false }));
-                            }
-                            if ui.button("Push all tags").clicked() {
-                                intents.push(Intent::PushAllTags);
-                            }
-                            ui.separator();
-                            if ui.button("Force push (with lease)…").clicked() {
-                                intents.push(Intent::Push(PushOptions { tags: false, force_with_lease: true }));
-                            }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-                if ui.button("+ Branch").on_hover_text(format!("Create a branch  ({}{}B)", cmd(), shift())).clicked() {
-                    intents.push(Intent::NewBranch { start: None });
-                }
-                if ui
-                    .add_enabled(!snap.head.unborn(), egui::Button::new("⤵ Merge"))
-                    .on_hover_text(format!("Merge a branch into {}  ({}{}M)", snap.current_branch().unwrap_or("HEAD"), cmd(), shift()))
-                    .clicked()
-                {
-                    intents.push(Intent::Merge(None));
-                }
-                if ui
-                    .add_enabled(!snap.head.unborn(), egui::Button::new("⚑ Tag"))
-                    .on_hover_text(format!("Tag the current commit  ({}{}T)", cmd(), shift()))
-                    .clicked()
-                {
-                    intents.push(Intent::NewTag { target: None });
-                }
-                let label = if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" };
-                if widgets::folder_button(ui, label).on_hover_text(format!("{label}  ({}{}R)", cmd(), shift())).clicked() {
-                    intents.push(Intent::Reveal(None));
-                }
+                intents.push(Intent::Push(PushOptions::default()));
             }
+            ui.add_enabled_ui(can_push, |ui| {
+                ui.menu_button("▾", |ui| {
+                    if ui.button("Push with tags").clicked() {
+                        intents.push(Intent::Push(PushOptions { tags: true, force_with_lease: false }));
+                    }
+                    if ui.button("Push all tags").clicked() {
+                        intents.push(Intent::PushAllTags);
+                    }
+                    ui.separator();
+                    if ui.button("Force push (with lease)…").clicked() {
+                        intents.push(Intent::Push(PushOptions { tags: false, force_with_lease: true }));
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        if ui.button("+ Branch").on_hover_text(tip(Action::NewBranch, "Create a branch")).clicked() {
+            intents.push(Intent::NewBranch { start: None });
+        }
+        if ui
+            .add_enabled(!snap.head.unborn(), egui::Button::new("⤵ Merge"))
+            .on_hover_text(tip(Action::Merge, &format!("Merge a branch into {}", snap.current_branch().unwrap_or("HEAD"))))
+            .clicked()
+        {
+            intents.push(Intent::Merge(None));
+        }
+        if ui
+            .add_enabled(!snap.head.unborn(), egui::Button::new("⚑ Tag"))
+            .on_hover_text(tip(Action::NewTag, "Tag the current commit"))
+            .clicked()
+        {
+            intents.push(Intent::NewTag { target: None });
+        }
+        let label = if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" };
+        if ui.button(format!("🗀 {label}")).on_hover_text(tip(Action::Reveal, label)).clicked() {
+            intents.push(Intent::Reveal(None));
         }
     }
 
@@ -1684,7 +1694,7 @@ impl MiniGitApp {
     fn status_bar(&mut self, ui: &mut Ui) {
         let pal = theme::palette(ui.ctx());
         let frame = egui::Frame::new().fill(pal.toolbar).inner_margin(Margin::symmetric(10, 4));
-        egui::Panel::bottom("status").frame(frame).show(ui, |ui| {
+        egui::Panel::bottom(crate::ui::window_id(ui.ctx(), "status")).frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(20.0);
                 if let Some(label) = self.worker.busy() {
@@ -1705,7 +1715,7 @@ impl MiniGitApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let failures = self.git.log.lock().unwrap().iter().rev().take(20).filter(|e| !e.ok).count();
                     let label = if failures > 0 && !self.settings.log_open { "Log •" } else { "Log" };
-                    widgets::toggle(ui, &mut self.settings.log_open, label, &format!("Git commands and their output  ({}L)", cmd()));
+                    widgets::toggle(ui, &mut self.settings.log_open, label, &self.settings.bindings.tip(Command::Menu(Action::ToggleLog), "Git commands and their output"));
                 });
             });
         });
@@ -1717,7 +1727,7 @@ impl MiniGitApp {
         }
         let pal = theme::palette(ui.ctx());
         let frame = egui::Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, pal.border));
-        egui::Panel::bottom("log").resizable(true).default_size(180.0).size_range(80.0..=600.0).frame(frame).show(ui, |ui| {
+        egui::Panel::bottom(crate::ui::window_id(ui.ctx(), "log")).resizable(true).default_size(180.0).size_range(80.0..=600.0).frame(frame).show(ui, |ui| {
             let entries = self.git.log.lock().unwrap().clone();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Git log").strong());
@@ -1793,7 +1803,7 @@ impl MiniGitApp {
             HistoryScope::All => None,
             HistoryScope::Reference(reference) => Some(reference),
         };
-        egui::Panel::left("sidebar")
+        egui::Panel::left(crate::ui::window_id(ui.ctx(), "sidebar"))
             .resizable(true)
             .default_size(230.0)
             .size_range(170.0..=420.0)
@@ -1827,9 +1837,6 @@ impl MiniGitApp {
         if self.about_open && dialogs::about(ctx) {
             self.about_open = false;
         }
-        if self.shortcuts_open && dialogs::shortcuts(ctx) {
-            self.shortcuts_open = false;
-        }
         if let Some(prefs) = &mut self.prefs {
             let update = self.updater.state();
             let previous_git = self.settings.git_path.clone();
@@ -1862,12 +1869,6 @@ impl MiniGitApp {
 
     /// Credential prompts from git / ssh (see `crate::askpass`).
     fn prompt_ui(&mut self, ctx: &egui::Context) {
-        if self.prompt.is_none()
-            && let Some(prompt) = self.askpass.as_ref().and_then(AskPass::next_prompt)
-        {
-            self.prompt = Some(PromptState { prompt, input: String::new(), remember: false });
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        }
         let Some(state) = &mut self.prompt else { return };
         let kind = state.prompt.kind();
         let pal = theme::palette(ctx);
@@ -1948,42 +1949,6 @@ pub struct ToolAvailability {
     pub merge: bool,
 }
 
-/// The branch switcher in the toolbar.
-fn branch_menu(ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
-    let pal = theme::palette(ui.ctx());
-    let label = match (&snap.head.branch, &snap.head.oid) {
-        (Some(b), _) => b.clone(),
-        (None, Some(oid)) => format!("detached at {}", &oid[..oid.len().min(7)]),
-        (None, None) => "no branch".into(),
-    };
-    let mut text = RichText::new(format!("⎇ {label} ▾")).strong();
-    if snap.head.branch.is_none() {
-        text = text.color(pal.conflict);
-    }
-    ui.menu_button(text, |ui| {
-        ui.set_min_width(240.0);
-        ui.label(RichText::new("Switch branch").small().color(pal.text_dim));
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for b in snap.local_branches() {
-                let current = b.head;
-                let text = if current { RichText::new(format!("✔ {}", b.name)).strong() } else { RichText::new(format!("   {}", b.name)) };
-                if ui.add_enabled(!current, egui::Button::new(text).frame_when_inactive(false)).clicked() {
-                    intents.push(Intent::Checkout(b.name.clone()));
-                }
-            }
-        });
-        ui.separator();
-        if ui.button("+ New Branch…").clicked() {
-            intents.push(Intent::NewBranch { start: None });
-        }
-    })
-    .response
-    .on_hover_text(match (&snap.head.upstream, snap.head.ahead, snap.head.behind) {
-        (Some(up), a, b) => format!("Tracking {up} · {a} ahead, {b} behind"),
-        (None, _, _) => "Not published to a remote yet".into(),
-    });
-}
-
 fn first_change(snap: &Snapshot) -> Option<Selection> {
     snap.conflicts()
         .next()
@@ -2025,48 +1990,10 @@ fn move_repository_to_trash(git: &Git, path: &Path) -> Result<String, GitError> 
     Ok("Repository moved to Trash.".into())
 }
 
-pub fn spawn_window(restore: Option<&str>) -> std::io::Result<()> {
-    let args: Vec<&str> = match restore { Some(id) => vec!["--restore-window", id], None => vec!["--repositories"] };
-    #[cfg(target_os = "macos")]
-    if let Some(bundle) = crate::update::bundle_path() {
-        let mut command = std::process::Command::new("/usr/bin/open");
-        command.arg("-n");
-        if let Some(profile) = std::env::var_os("MINIGIT_STORAGE_PATH") {
-            let mut env = std::ffi::OsString::from("MINIGIT_STORAGE_PATH=");
-            env.push(profile);
-            command.arg("--env").arg(env);
-        }
-        command.arg(bundle).arg("--args").args(&args).spawn()?;
-        return Ok(());
-    }
-    std::process::Command::new(std::env::current_exe()?).args(&args).spawn()?;
-    Ok(())
-}
-
-impl eframe::App for MiniGitApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for done in self.worker.poll() { self.handle_done(done); }
-        for action in platform::take_actions() { self.action(action, ctx); }
-        if self.session.is_some() {
-            // Logic runs even when a window is minimized or fully covered.
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            if self.session_poll.elapsed() >= std::time::Duration::from_millis(250) {
-                self.session_poll = std::time::Instant::now();
-                if self.session.as_ref().is_some_and(|s| s.quitting().unwrap_or(false)) {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-        }
-        self.checkpoint_session();
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+impl MiniGitApp {
+    fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let previous_files = self.settings.files.clone();
-        self.poll_picker();
-        for path in platform::take_opened() {
-            self.open(path);
-        }
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if self.repo.is_none() {
@@ -2101,6 +2028,10 @@ impl eframe::App for MiniGitApp {
             crate::ui::welcome::ui(ui, &self.settings.recent, &self.settings.projects, self.git_missing.as_deref(), &mut intents);
         }
         self.dialogs(&ctx, &mut intents);
+        #[cfg(target_os = "macos")]
+        if focused {
+            self.sync_menu();
+        }
         for intent in intents {
             self.apply(intent);
         }
@@ -2112,9 +2043,8 @@ impl eframe::App for MiniGitApp {
             log::error!("Could not save file view defaults: {e}");
         }
         self.checkpoint_session();
-        if let Some(bundle) = self.restart.take() {
-            crate::update::relaunch(&bundle);
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if self.restart.is_some() {
+            platform::push_action(Action::Quit);
         }
         let title = self.window_title();
         if title != self.title {
@@ -2123,18 +2053,23 @@ impl eframe::App for MiniGitApp {
         }
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.sync_projects();
-        self.checkpoint_session();
-        if let Some(session) = &self.session && let Err(e) = session.save_settings(&self.settings) {
-            log::warn!("Could not save preferences: {e}");
+    // Preferences follow focus, while each window keeps its own repository and view.
+    fn sync_preferences(&mut self, settings: &Settings) {
+        if self.settings.git_path != settings.git_path {
+            self.git = self.git.with_exe(&settings.git_path);
+            self.git_missing = self.git.version().err().map(|e| e.message);
         }
-        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+        self.settings = Settings {
+            last_repo: self.settings.last_repo.clone(),
+            files: self.settings.files.clone(),
+            diff: self.settings.diff.clone(),
+            history_all: self.settings.history_all,
+            log_open: self.settings.log_open,
+            ..settings.clone()
+        };
     }
 
-    fn auto_save_interval(&self) -> std::time::Duration { std::time::Duration::from_secs(2) }
-
-    fn on_exit(&mut self) {
+    fn finish(&mut self) {
         self.checkpoint_session();
         if let Some(session) = &self.session && let Err(e) = session.finish() {
             log::error!("Could not finish window session: {e}");
@@ -2168,9 +2103,9 @@ mod tests {
     fn overview() -> MiniGitApp {
         let ctx = egui::Context::default();
         MiniGitApp {
-            settings: Settings::default(), projects: None, session: None, session_poll: std::time::Instant::now(), git: Git::new("", None, None),
+            settings: Settings::default(), projects: None, session: None, git: Git::new("", None, None),
             worker: Worker::new(ctx.clone()), askpass: None, repo: None, dialog: None,
-            prompt: None, prefs: None, about_open: false, shortcuts_open: false,
+            prompt: None, prefs: None, about_open: false,
             updater: Updater::new(), manual_check: false, restart: None, status: None,
             picker: None, focused: true, git_missing: None, title: String::new(), ctx,
         }
@@ -2184,6 +2119,32 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "commit jobs did not finish: {:?}", app.status);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn custom_shortcuts_follow_window_focus_and_are_blocked_in_dialogs() {
+        use egui::Modifiers;
+        let mut source = overview();
+        let mut window = overview();
+        let key = shortcuts::chord(Key::D, Modifiers::COMMAND | Modifiers::SHIFT);
+        source.settings.bindings.assign(Command::Menu(Action::Refresh), Some(key)).unwrap();
+        window.sync_preferences(&source.settings);
+        let ctx = window.ctx.clone();
+        let press = |window: &mut MiniGitApp, key: Key, modifiers| {
+            let events = [true, false].into_iter().map(|pressed| egui::Event::Key {
+                key, pressed, repeat: false, modifiers, physical_key: None,
+            }).collect();
+            let mut actions = vec![];
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
+                actions.extend(window.shortcuts(&ctx));
+            });
+            output.textures_delta.clear();
+            actions
+        };
+        assert!(press(&mut window, Key::R, Modifiers::COMMAND).is_empty());
+        assert_eq!(press(&mut window, key.logical_key, key.modifiers), [Action::Refresh]);
+        window.about_open = true;
+        assert!(press(&mut window, key.logical_key, key.modifiers).is_empty());
     }
 
     #[test]
@@ -2380,6 +2341,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+        app.apply(Intent::ClearFileSelection);
+        app.after_snapshot();
+        let repo = app.repo.as_ref().unwrap();
+        assert!(repo.selection.is_none() && repo.diff.is_none());
         std::fs::remove_dir_all(base).unwrap();
     }
 

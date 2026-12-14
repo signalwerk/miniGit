@@ -8,10 +8,11 @@
 //! as a dialog. After a successful login git hands the credentials to its own
 //! credential helper (e.g. the macOS keychain), as it would in a terminal.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,8 +59,9 @@ pub fn kind_of(text: &str) -> PromptKind {
 pub struct AskPass {
     pub socket: PathBuf,
     dir: PathBuf,
-    pending: Arc<Mutex<VecDeque<Prompt>>>,
+    pending: Receiver<Prompt>,
     remembered: Arc<Mutex<HashMap<String, String>>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl AskPass {
@@ -72,8 +74,11 @@ impl AskPass {
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(std::env::temp_dir);
-            remove_stale(&base);
-            let dir = base.join(format!("minigit-{}", std::process::id()));
+            // Each window owns its prompt queue and socket, even when the PID is shared.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            if index == 0 { remove_stale(&base); }
+            let dir = base.join(format!("minigit-{}-{index}", std::process::id()));
             let create = || std::fs::DirBuilder::new().mode(0o700).create(&dir);
             if create().is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -81,17 +86,19 @@ impl AskPass {
             }
             let socket = dir.join("askpass.sock");
             let listener = UnixListener::bind(&socket).ok()?;
-            let pending: Arc<Mutex<VecDeque<Prompt>>> = Arc::default();
+            let (tx, pending) = channel();
             let remembered: Arc<Mutex<HashMap<String, String>>> = Arc::default();
-            let (p, r) = (pending.clone(), remembered.clone());
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (stop, r) = (stopped.clone(), remembered.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (p, r, ctx) = (p.clone(), r.clone(), ctx.clone());
-                    std::thread::spawn(move || serve(stream, &p, &r, &ctx));
+                    if stop.load(Ordering::Acquire) { break; }
+                    let (tx, ctx, remembered) = (tx.clone(), ctx.clone(), r.clone());
+                    std::thread::spawn(move || serve(stream, &tx, &remembered, &ctx));
                 }
             });
-            Some(Self { socket, dir, pending, remembered })
+            Some(Self { socket, dir, pending, remembered, stopped })
         }
         #[cfg(not(unix))]
         {
@@ -101,7 +108,7 @@ impl AskPass {
     }
 
     pub fn next_prompt(&self) -> Option<Prompt> {
-        self.pending.lock().unwrap().pop_front()
+        self.pending.try_recv().ok()
     }
 
     /// Answer the same prompt automatically until MiniGit quits.
@@ -124,7 +131,9 @@ fn remove_stale(base: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("minigit-")) else { continue };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let valid = pid.split_once('-').map_or_else(|| numeric(pid), |(pid, index)| numeric(pid) && numeric(index));
+        if !valid {
             continue;
         }
         let socket = entry.path().join("askpass.sock");
@@ -136,13 +145,17 @@ fn remove_stale(base: &Path) {
 
 impl Drop for AskPass {
     fn drop(&mut self) {
+        // Wake the listener so closing a window releases its thread and pending requests.
+        self.stopped.store(true, Ordering::Release);
+        #[cfg(unix)]
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 fn serve<S: Read + Write>(
     mut stream: S,
-    pending: &Mutex<VecDeque<Prompt>>,
+    pending: &Sender<Prompt>,
     remembered: &Mutex<HashMap<String, String>>,
     ctx: &egui::Context,
 ) {
@@ -155,8 +168,8 @@ fn serve<S: Read + Write>(
     let known = remembered.lock().unwrap().get(&text).cloned();
     let answer = known.or_else(|| {
         let (tx, rx) = channel();
-        pending.lock().unwrap().push_back(Prompt { text, reply: tx });
-        ctx.request_repaint();
+        pending.send(Prompt { text, reply: tx }).ok()?;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
         rx.recv_timeout(Duration::from_secs(15 * 60)).ok().flatten()
     });
     let reply = match answer {
@@ -218,9 +231,9 @@ mod tests {
         probe.shutdown(std::net::Shutdown::Write).unwrap();
         probe.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let server = std::thread::spawn(move || {
-            let pending = Mutex::default();
-            serve(connection, &pending, &Mutex::default(), &egui::Context::default());
-            assert!(pending.lock().unwrap().is_empty());
+            let (tx, pending) = channel();
+            serve(connection, &tx, &Mutex::default(), &egui::Context::default());
+            assert!(pending.try_recv().is_err());
         });
 
         // The server closes the connection without waiting for input from the UI.
@@ -233,6 +246,9 @@ mod tests {
     fn round_trip_through_socket() {
         let ctx = egui::Context::default();
         let ask = AskPass::start(ctx).expect("socket");
+        // A second window must neither replace the first socket nor receive its prompts.
+        let other = AskPass::start(egui::Context::default()).unwrap();
+        assert_ne!(ask.socket, other.socket);
         let socket = ask.socket.clone();
         let client = std::thread::spawn(move || {
             use std::os::unix::net::UnixStream;
@@ -248,6 +264,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        assert!(other.next_prompt().is_none());
+        drop(other);
         assert_eq!(prompt.kind(), PromptKind::Secret);
         ask.remember(&prompt.text, "s3cret");
         prompt.answer(Some("s3cret".into()));

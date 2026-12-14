@@ -125,7 +125,7 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
             .quiet()
             .text()?,
     );
-    let remotes = parse::remotes(&git.cmd(root).args(["remote", "-v"]).quiet().text()?);
+    let remotes = remotes(git, root)?;
     let log = if head.unborn() && *scope == HistoryScope::Head {
         Vec::new()
     } else {
@@ -524,6 +524,22 @@ pub fn delete_remote_tag(git: &Git, root: &Path, remote: &str, name: &str) -> Re
     Ok(format!("Deleted tag {name} from {remote}"))
 }
 
+fn remotes(git: &Git, root: &Path) -> Result<Vec<Remote>, GitError> {
+    Ok(parse::remotes(&git.cmd(root).args(["remote", "-v"]).quiet().text()?))
+}
+
+pub fn set_remote_url(git: &Git, root: &Path, remote: &Remote, url: &str) -> Result<String, GitError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(GitError::new("Enter a remote URL."));
+    }
+    if !remotes(git, root)?.contains(remote) {
+        return Err(GitError::new(format!("Remote {} changed or was removed. Review the remotes and try again.", remote.name)));
+    }
+    git.cmd(root).args(["remote", "set-url", "--", &remote.name, url]).run()?;
+    Ok(format!("Updated URL for {}", remote.name))
+}
+
 pub fn add_remote(git: &Git, root: &Path, name: &str, url: &str) -> Result<String, GitError> {
     git.cmd(root).args(["remote", "add", name, url.trim()]).run()?;
     Ok(format!("Added remote {name}"))
@@ -619,6 +635,27 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_remote_preserves_other_remotes_and_explicit_push_urls() {
+        let git = Git::new("", None, None);
+        let root = std::env::temp_dir().join(format!("minigit-remote-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        init(&git, &root).unwrap();
+        add_remote(&git, &root, "origin", "../old repo").unwrap();
+        add_remote(&git, &root, "upstream", "../other").unwrap();
+        git.cmd(&root).args(["remote", "set-url", "--push", "origin", "../publish"]).run().unwrap();
+        let origin = Remote { name: "origin".into(), url: "../old repo".into() };
+        assert!(set_remote_url(&git, &root, &origin, "  ").is_err());
+        set_remote_url(&git, &root, &origin, " ../new repo ").unwrap();
+        assert!(set_remote_url(&git, &root, &origin, "../stale").is_err());
+        assert_eq!(remotes(&git, &root).unwrap(), [
+            Remote { name: "origin".into(), url: "../new repo".into() },
+            Remote { name: "upstream".into(), url: "../other".into() },
+        ]);
+        assert_eq!(git.cmd(&root).args(["remote", "get-url", "--push", "origin"]).text().unwrap().trim(), "../publish");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn branch_tag_and_remote_histories_are_scoped_without_checkout() {

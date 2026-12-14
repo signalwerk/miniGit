@@ -16,6 +16,13 @@ pub enum Entry<'a> {
     Folder { name: &'a str, path: &'a str, id: egui::Id, indices: &'a [usize] },
 }
 
+#[derive(Clone, Copy)]
+enum Folders {
+    Plain,
+    Controls(egui::Id),
+    WithMenu(fn(&egui::Response, &str)),
+}
+
 #[derive(Default)]
 struct Tree<'a> {
     dirs: BTreeMap<&'a str, Tree<'a>>,
@@ -33,18 +40,23 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, prefix: &str, controls: bool, entry: &mut impl FnMut(&mut Ui, Entry<'_>)) {
+    fn show(&mut self, ui: &mut Ui, prefix: &str, folders: Folders, entry: &mut impl FnMut(&mut Ui, Entry<'_>)) {
         for (name, dir) in &mut self.dirs {
             let path = format!("{prefix}/{name}");
-            if controls {
-                let id = ui.make_persistent_id(&path);
+            if let Folders::Controls(root) = folders {
+                // Recursive disclosure must also reach folders under closed ancestors.
+                let id = root.with(path.trim_start_matches('/'));
                 egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                     .show_header(ui, |ui| {
                         entry(ui, Entry::Folder { name, path: path.trim_start_matches('/'), id, indices: &dir.indices });
                     })
-                    .body(|ui| dir.show(ui, &path, controls, entry));
+                    .body(|ui| dir.show(ui, &path, folders, entry));
             } else {
-                egui::CollapsingHeader::new(*name).id_salt(&path).default_open(true).show(ui, |ui| dir.show(ui, &path, controls, entry));
+                let header = egui::CollapsingHeader::new(*name).id_salt(&path).default_open(true)
+                    .show(ui, |ui| dir.show(ui, &path, folders, entry));
+                if let Folders::WithMenu(menu) = folders {
+                    menu(&header.header_response, path.trim_start_matches('/'));
+                }
             }
         }
         self.files.sort_by_key(|(name, _)| *name);
@@ -55,25 +67,35 @@ impl<'a> Tree<'a> {
 }
 
 pub fn show(ui: &mut Ui, id: &str, tree: bool, paths: &[&str], mut entry: impl FnMut(&mut Ui, usize, bool)) {
-    render(ui, id, tree, false, paths, |ui, node| {
+    render(ui, id, tree, Folders::Plain, paths, |ui, node| {
         if let Entry::File { index, tree } = node {
             entry(ui, index, tree);
         }
     });
 }
 
-pub fn show_with_controls(ui: &mut Ui, id: &str, tree: bool, paths: &[&str], entry: impl FnMut(&mut Ui, Entry<'_>)) {
-    render(ui, id, tree, true, paths, entry);
+pub fn show_with_folder_menu(
+    ui: &mut Ui, id: &str, paths: &[&str], menu: fn(&egui::Response, &str), mut entry: impl FnMut(&mut Ui, usize),
+) {
+    render(ui, id, true, Folders::WithMenu(menu), paths, |ui, node| {
+        if let Entry::File { index, .. } = node {
+            entry(ui, index);
+        }
+    });
 }
 
-fn render(ui: &mut Ui, id: &str, tree: bool, controls: bool, paths: &[&str], mut entry: impl FnMut(&mut Ui, Entry<'_>)) {
+pub fn show_with_controls(ui: &mut Ui, id: &str, tree: bool, paths: &[&str], entry: impl FnMut(&mut Ui, Entry<'_>)) {
+    render(ui, id, tree, Folders::Controls(ui.make_persistent_id(id)), paths, entry);
+}
+
+fn render(ui: &mut Ui, id: &str, tree: bool, folders: Folders, paths: &[&str], mut entry: impl FnMut(&mut Ui, Entry<'_>)) {
     ui.push_id(id, |ui| {
         if tree {
             let mut root = Tree::default();
             for (index, path) in paths.iter().enumerate() {
                 root.insert(path, index);
             }
-            root.show(ui, "", controls, &mut entry);
+            root.show(ui, "", folders, &mut entry);
         } else {
             for index in 0..paths.len() {
                 entry(ui, Entry::File { index, tree: false });

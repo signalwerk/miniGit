@@ -5,6 +5,7 @@ pub mod diff_view;
 pub mod history;
 pub mod files;
 pub mod sidebar;
+pub mod shortcut_editor;
 pub mod welcome;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +15,18 @@ use egui::{Color32, CornerRadius, Margin, Response, RichText, Stroke, Ui};
 use crate::diff::DiffOptions;
 use crate::theme::Palette;
 
+pub fn window_id(ctx: &egui::Context, name: &str) -> egui::Id {
+    let viewport = ctx.viewport_id();
+    if viewport == egui::ViewportId::ROOT {
+        egui::Id::new(name)
+    } else {
+        viewport.0.with(name)
+    }
+}
+
 pub fn dialog_modal(ctx: &egui::Context, id: &str) -> egui::Modal {
     let pal = crate::theme::palette(ctx);
-    egui::Modal::new(egui::Id::new(id)).frame(
+    egui::Modal::new(window_id(ctx, id)).frame(
         egui::Frame::popup(&ctx.global_style())
             .fill(pal.panel)
             .stroke(Stroke::new(1.0, pal.border))
@@ -165,20 +175,6 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> Respons
     .on_hover_text(tip)
 }
 
-/// A font-independent folder icon for revealing the repository on disk.
-pub fn folder_button(ui: &mut Ui, label: &str) -> Response {
-    let pal = crate::theme::palette(ui.ctx());
-    let size = egui::Vec2::splat(ui.spacing().interact_size.y.max(24.0));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
-    if response.hovered() { ui.painter().rect_filled(rect, 4.0, pal.hover); }
-    let origin = rect.center() - egui::vec2(8.0, 6.0);
-    let points = [(0.0, 3.0), (0.0, 0.0), (6.0, 0.0), (8.0, 3.0), (16.0, 3.0), (16.0, 12.0), (0.0, 12.0)]
-        .map(|(x, y)| origin + egui::vec2(x, y)).to_vec();
-    ui.painter().add(egui::Shape::closed_line(points, Stroke::new(1.4, if response.hovered() { pal.accent } else { pal.text_dim })));
-    response
-}
-
 /// Platform specific name of the command key.
 pub fn cmd() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
@@ -191,7 +187,7 @@ pub fn shift() -> &'static str {
 
 /// Should global single-key shortcuts fire (no text field focused)?
 pub fn keys_free(ctx: &egui::Context) -> bool {
-    !ctx.egui_wants_keyboard_input()
+    !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx)
 }
 
 /// Colour for a git status letter.

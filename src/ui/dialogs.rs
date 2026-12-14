@@ -6,10 +6,10 @@ use egui::{Key, RichText, Ui};
 
 use super::{
     danger_button, dialog_footer, dialog_modal, dialog_title, field_label, hint, primary_button, secondary_button,
-    section_title, segmented,
+    section_title,
 };
 use crate::app::{Intent, Op, PrefsState, Settings};
-use crate::git::parse::repo_name_from_url;
+use crate::git::parse::{Remote, repo_name_from_url};
 use crate::git::repo::{PullMode, Snapshot};
 use crate::git::{Git, GitError};
 use crate::theme::ThemeChoice;
@@ -23,6 +23,7 @@ pub enum Dialog {
     Merge { branch: String, no_ff: bool },
     NewTag { name: String, target: String, message: String, push: bool, can_push: bool, focus: bool },
     AddRemote { name: String, url: String, focus: bool },
+    EditRemote { remote: Remote, url: String, focus: bool, reveal: bool },
     Confirm { title: String, message: String, confirm: String, danger: bool, intent: Box<Intent> },
     Error { title: String, error: GitError },
     RemoveRepository { path: String },
@@ -282,6 +283,30 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
                     }
                 });
             }
+            Dialog::EditRemote { remote, url, focus, reveal } => {
+                dialog_title(ui, "Edit Remote URL");
+                field_label(ui, &format!("URL for {}", remote.name));
+                let sensitive = crate::git::redact(&remote.url) != remote.url || crate::git::redact(url) != *url;
+                let field = ui.add(egui::TextEdit::singleline(url).hint_text("https://… or git@…")
+                    .password(sensitive && !*reveal).desired_width(f32::INFINITY));
+                if std::mem::take(focus) {
+                    field.request_focus();
+                }
+                if sensitive {
+                    ui.checkbox(reveal, "Show URL with password");
+                }
+                hint(ui, "A separate push URL, if configured, stays unchanged.");
+                let url = url.trim();
+                let ok = !url.is_empty() && url != remote.url;
+                dialog_footer(ui, |ui| {
+                    if primary_button(ui, "Save", ok).clicked() || (ok && enter(ui)) {
+                        result = DialogResult::Submit(Intent::Run(Op::EditRemote { remote: remote.clone(), url: url.to_owned() }));
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        result = DialogResult::Close;
+                    }
+                });
+            }
             Dialog::Confirm { title, message, confirm, danger, intent } => {
                 dialog_title(ui, title);
                 ui.add(egui::Label::new(RichText::new(message.as_str()).color(pal.text)).wrap());
@@ -396,98 +421,237 @@ fn tool_picker(ui: &mut Ui, id: &str, tool: &mut Tool, cmd: &mut String, merge: 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    General,
+    Git,
+    Tools,
+    Shortcuts,
+    Updates,
+}
+
+impl Tab {
+    fn draw(self, ui: &mut Ui, label: &str, width: f32, selected: bool) -> bool {
+        use egui::{Align2, FontId, Stroke, StrokeKind, vec2};
+        let pal = crate::theme::palette(ui.ctx());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 60.0), egui::Sense::click());
+        let p = ui.painter();
+        if selected || response.hovered() {
+            p.rect_filled(rect, 8.0, if selected { pal.accent_bg } else { pal.hover });
+        }
+        let color = if selected { pal.accent } else if response.hovered() { pal.text } else { pal.text_dim };
+        let stroke = Stroke::new(1.7, color);
+        let center = rect.center_top() + vec2(0.0, 19.5);
+        let at = |x, y| center + vec2(x, y);
+        let line = |x, y, u, v| p.line_segment([at(x, y), at(u, v)], stroke);
+        let box_at = |x, y, w, h| {
+            p.rect_stroke(egui::Rect::from_center_size(at(x, y), vec2(w, h)), 2.5, stroke, StrokeKind::Middle)
+        };
+        match self {
+            Self::General => {
+                for (x, y) in [(-4.0, -7.0), (4.0, 0.0), (-2.0, 7.0)] {
+                    line(-10.0, y, x - 2.4, y);
+                    line(x + 2.4, y, 10.0, y);
+                    p.circle_stroke(at(x, y), 2.4, stroke);
+                }
+            }
+            Self::Git => {
+                line(-6.0, -5.0, -6.0, 5.0);
+                line(-6.0, 2.0, 6.0, -2.0);
+                line(6.0, -2.0, 6.0, -5.0);
+                for (x, y) in [(-6.0, -7.5), (-6.0, 7.5), (6.0, -7.5)] {
+                    p.circle_stroke(at(x, y), 2.5, stroke);
+                }
+            }
+            Self::Tools => {
+                box_at(0.0, 0.0, 22.0, 18.0);
+                line(0.0, -9.0, 0.0, 9.0);
+                line(-8.0, -3.5, -3.0, -3.5);
+                line(3.0, 3.0, 8.0, 3.0);
+                line(5.5, 0.5, 5.5, 5.5);
+            }
+            Self::Shortcuts => {
+                box_at(0.0, 0.0, 24.0, 16.0);
+                for y in [-4.0, 0.0] {
+                    for x in [-8.0, -4.0, 0.0, 4.0, 8.0] {
+                        p.circle_filled(at(x, y), 1.0, color);
+                    }
+                }
+                line(-6.0, 4.0, 6.0, 4.0);
+            }
+            Self::Updates => {
+                p.circle_stroke(center, 10.5, stroke);
+                line(0.0, -5.0, 0.0, 5.0);
+                line(0.0, -5.0, -4.5, -0.5);
+                line(0.0, -5.0, 4.5, -0.5);
+            }
+        }
+        p.text(rect.center_bottom() - vec2(0.0, 14.0), Align2::CENTER_CENTER, label, FontId::proportional(13.0), color);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+}
+
+fn appearance(ui: &mut Ui, theme: &mut ThemeChoice) {
+    use crate::theme::{DARK, LIGHT};
+    use egui::{Align2, FontId, Rect, Stroke, StrokeKind, vec2};
+    let pal = crate::theme::palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let width = (ui.available_width() - 24.0) / 3.0;
+        for (choice, label) in [(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")] {
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 106.0), egui::Sense::click());
+            if response.clone().on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *theme = choice;
+                theme.apply(ui.ctx());
+            }
+            let selected = *theme == choice;
+            let p = ui.painter();
+            let preview = rect.with_max_y(rect.bottom() - 26.0).shrink(3.0);
+            for (colors, clip) in [(&LIGHT, preview.with_max_x(preview.center().x)), (&DARK, preview.with_min_x(preview.center().x))] {
+                if choice == ThemeChoice::Light && colors.dark || choice == ThemeChoice::Dark && !colors.dark {
+                    continue;
+                }
+                let painter = p.with_clip_rect(if choice == ThemeChoice::System { clip } else { preview });
+                painter.rect_filled(preview, 5.0, colors.bg);
+                let at = |x, y| preview.left_top() + vec2(x, y);
+                let sidebar = preview.width() * 0.32;
+                let bar = |x, y, w, h, color| painter.rect_filled(Rect::from_min_size(at(x, y), vec2(w, h)), 2.0, color);
+                bar(0.0, 0.0, preview.width(), 13.0, colors.toolbar);
+                for i in 0..3 { painter.circle_filled(at(7.0 + 7.0 * i as f32, 6.5), 1.8, colors.text_dim); }
+                bar(0.0, 13.0, sidebar, preview.height() - 13.0, colors.panel);
+                bar(4.0, 22.0, sidebar - 8.0, 11.0, colors.accent_bg);
+                for i in 0..4 {
+                    let y = 26.0 + i as f32 * 11.0;
+                    bar(8.0, y, sidebar - 19.0, 3.0, if i == 0 { colors.accent } else { colors.border });
+                    let x = sidebar + 9.0;
+                    let w = preview.width() - x - 10.0;
+                    if i == 1 || i == 2 {
+                        bar(x - 4.0, y - 4.0, w + 8.0, 11.0, if i == 1 { colors.del_bg } else { colors.add_bg });
+                    }
+                    let color = [colors.text_dim, colors.del_fg, colors.add_fg, colors.text_dim][i];
+                    bar(x, y, w * [0.58, 0.7, 0.9, 0.4][i], 3.0, color);
+                }
+            }
+            let color = if selected { pal.accent } else if response.hovered() { pal.text_dim } else { pal.border };
+            p.rect_stroke(preview.expand(2.0), 6.0, Stroke::new(if selected { 2.0 } else { 1.0 }, color), StrokeKind::Middle);
+            p.text(rect.center_bottom() - vec2(0.0, 10.0), Align2::CENTER_CENTER, label,
+                FontId::proportional(13.0), if selected { pal.accent } else { pal.text });
+        }
+    });
+}
+
 pub fn preferences(ctx: &egui::Context, settings: &mut Settings, prefs: &mut PrefsState, update: &UpdateState, git: &Git) -> PrefsOut {
     let pal = crate::theme::palette(ctx);
     let mut out = PrefsOut { close: false, save_identity: false, check_updates: false };
     let modal = dialog_modal(ctx, "preferences").show(ctx, |ui| {
-        ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
+        ui.set_width(566.0_f32.min(ctx.content_rect().width() - 80.0));
         dialog_title(ui, "Preferences");
-        let max_h = (ctx.content_rect().height() - 220.0).max(200.0);
-        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-            section_title(ui, "Appearance");
-            if segmented(ui, &mut settings.theme, &[
-                (ThemeChoice::System, "System", "Follow the system appearance"),
-                (ThemeChoice::Light, "Light", "Use light appearance"),
-                (ThemeChoice::Dark, "Dark", "Use dark appearance"),
-            ]) {
-                settings.theme.apply(ui.ctx());
-            }
-            ui.add_space(4.0);
-            ui.checkbox(&mut settings.reopen_last, "Restore open windows on startup");
-            ui.add_space(18.0);
-
-            section_title(ui, "Git");
-            field_label(ui, "Git executable");
-            ui.add(
-                egui::TextEdit::singleline(&mut settings.git_path)
-                    .hint_text(format!("Automatic ({})", git.exe.display()))
-                    .desired_width(f32::INFINITY),
-            );
-            match &prefs.git_version {
-                Ok(v) => hint(ui, v),
-                Err(e) => {
-                    ui.label(RichText::new(e).size(12.0).color(pal.del_fg));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = (ui.available_width() - 16.0) / 5.0;
+            for (tab, label) in [
+                (Tab::General, "General"), (Tab::Git, "Git"), (Tab::Tools, "Tools"),
+                (Tab::Shortcuts, "Shortcuts"), (Tab::Updates, "Updates"),
+            ] {
+                if tab.draw(ui, label, width, prefs.tab == tab) {
+                    prefs.editor.cancel();
+                    prefs.tab = tab;
                 }
             }
-            ui.add_space(10.0);
-            field_label(ui, "Pull combines remote changes by");
-            egui::ComboBox::from_id_salt("pull-mode").selected_text(settings.pull_mode.label()).width(220.0).show_ui(ui, |ui| {
-                for mode in PullMode::ALL {
-                    ui.selectable_value(&mut settings.pull_mode, mode, mode.label());
-                }
-            });
-            ui.add_space(10.0);
-            field_label(ui, "Git identity (global user.name / user.email, used for commits)");
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 70.0) / 2.0;
-                ui.add(egui::TextEdit::singleline(&mut prefs.name).hint_text("Your Name").desired_width(w));
-                ui.add(egui::TextEdit::singleline(&mut prefs.email).hint_text("you@example.com").desired_width(w));
-                let changed = (prefs.name.clone(), prefs.email.clone()) != prefs.identity_saved;
-                if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
-                    out.save_identity = true;
-                }
-            });
-            ui.add_space(18.0);
-
-            section_title(ui, "External diff tool");
-            tool_picker(ui, "diff-tool", &mut settings.diff_tool, &mut settings.diff_cmd, false, git);
-            ui.add_space(14.0);
-            section_title(ui, "Merge tool");
-            tool_picker(ui, "merge-tool", &mut settings.merge_tool, &mut settings.merge_cmd, true, git);
-            ui.add_space(18.0);
-
-            section_title(ui, "Updates");
-            ui.checkbox(&mut settings.auto_update, "Check for updates automatically");
-            hint(ui, "On startup and every 24 hours while MiniGit is open.");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let busy = matches!(update, UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Installed(_));
-                if ui.add_enabled(!busy, egui::Button::new("Check for Updates")).clicked() {
-                    out.check_updates = true;
-                }
-                match update {
-                    UpdateState::Checking => {
-                        ui.spinner();
-                    }
-                    UpdateState::UpToDate => {
-                        ui.label(RichText::new("MiniGit is up to date.").size(12.5).color(pal.add_fg));
-                    }
-                    UpdateState::Available(m) => {
-                        ui.label(RichText::new(format!("MiniGit {} is available.", m.version)).size(12.5).color(pal.add_fg));
-                    }
-                    UpdateState::Failed(e) => {
-                        ui.label(RichText::new("Could not check for updates.").size(12.5).color(pal.del_fg)).on_hover_text(e);
-                    }
-                    UpdateState::Installing(_) => {
-                        ui.label("Installing update…");
-                    }
-                    UpdateState::Installed(_) => {
-                        ui.label("Restart to finish the update.");
-                    }
-                    UpdateState::Idle => {}
-                }
-            });
         });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(10.0);
+        let height = (ctx.content_rect().height() - 266.0).clamp(126.0, 352.0);
+        if prefs.tab == Tab::Shortcuts {
+            prefs.editor.ui(ui, &mut settings.bindings, height);
+        } else {
+            egui::ScrollArea::vertical().id_salt(prefs.tab).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                match prefs.tab {
+                    Tab::General => {
+                        section_title(ui, "Appearance");
+                        appearance(ui, &mut settings.theme);
+                        ui.add_space(22.0);
+                        section_title(ui, "Startup");
+                        ui.checkbox(&mut settings.reopen_last, "Restore open windows on startup");
+                    }
+                    Tab::Git => {
+                        section_title(ui, "Git executable");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut settings.git_path)
+                                .hint_text(format!("Automatic ({})", git.exe.display()))
+                                .desired_width(f32::INFINITY),
+                        );
+                        match &prefs.git_version {
+                            Ok(v) => hint(ui, v),
+                            Err(e) => {
+                                ui.label(RichText::new(e).size(12.0).color(pal.del_fg));
+                            }
+                        }
+                        ui.add_space(10.0);
+                        field_label(ui, "Pull combines remote changes by");
+                        egui::ComboBox::from_id_salt("pull-mode").selected_text(settings.pull_mode.label()).width(220.0).show_ui(ui, |ui| {
+                            for mode in PullMode::ALL {
+                                ui.selectable_value(&mut settings.pull_mode, mode, mode.label());
+                            }
+                        });
+                        ui.add_space(10.0);
+                        section_title(ui, "Commit identity");
+                        hint(ui, "Saved in your global Git configuration.");
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 70.0) / 2.0;
+                            ui.add(egui::TextEdit::singleline(&mut prefs.name).hint_text("Your Name").desired_width(w));
+                            ui.add(egui::TextEdit::singleline(&mut prefs.email).hint_text("you@example.com").desired_width(w));
+                            let changed = (prefs.name.clone(), prefs.email.clone()) != prefs.identity_saved;
+                            if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
+                                out.save_identity = true;
+                            }
+                        });
+                    }
+                    Tab::Tools => {
+                        section_title(ui, "External diff tool");
+                        tool_picker(ui, "diff-tool", &mut settings.diff_tool, &mut settings.diff_cmd, false, git);
+                        ui.add_space(14.0);
+                        section_title(ui, "Merge tool");
+                        tool_picker(ui, "merge-tool", &mut settings.merge_tool, &mut settings.merge_cmd, true, git);
+                    }
+                    Tab::Updates => {
+                        section_title(ui, "Updates");
+                        ui.checkbox(&mut settings.auto_update, "Check for updates automatically");
+                        hint(ui, "On startup and every 24 hours while MiniGit is open.");
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let busy = matches!(update, UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Installed(_));
+                            if ui.add_enabled(!busy, egui::Button::new("Check for Updates")).clicked() {
+                                out.check_updates = true;
+                            }
+                            match update {
+                                UpdateState::Checking => {
+                                    ui.spinner();
+                                }
+                                UpdateState::UpToDate => {
+                                    ui.label(RichText::new("MiniGit is up to date.").size(12.5).color(pal.add_fg));
+                                }
+                                UpdateState::Available(m) => {
+                                    ui.label(RichText::new(format!("MiniGit {} is available.", m.version)).size(12.5).color(pal.add_fg));
+                                }
+                                UpdateState::Failed(e) => {
+                                    ui.label(RichText::new("Could not check for updates.").size(12.5).color(pal.del_fg)).on_hover_text(e);
+                                }
+                                UpdateState::Installing(_) => {
+                                    ui.label("Installing update…");
+                                }
+                                UpdateState::Installed(_) => {
+                                    ui.label("Restart to finish the update.");
+                                }
+                                UpdateState::Idle => {}
+                            }
+                        });
+                    }
+                    Tab::Shortcuts => unreachable!(),
+                }
+            });
+        }
         dialog_footer(ui, |ui| {
             if primary_button(ui, "Done", true).clicked() {
                 out.close = true;
@@ -516,79 +680,6 @@ pub fn about(ctx: &egui::Context) -> bool {
             ui.hyperlink_to("minigit.signalwerk.ch", crate::app::WEBSITE);
             ui.add_space(6.0);
             ui.label(RichText::new("MIT licensed").size(12.0).color(pal.text_dim));
-        });
-        dialog_footer(ui, |ui| {
-            if secondary_button(ui, "Close").clicked() {
-                close = true;
-            }
-        });
-    });
-    close || modal.should_close()
-}
-
-pub fn shortcuts(ctx: &egui::Context) -> bool {
-    let pal = crate::theme::palette(ctx);
-    let c = super::cmd();
-    let s = super::shift();
-    let mut close = false;
-    let sections: [(&str, Vec<(&str, String)>); 5] = [
-        (
-            "Repository",
-            vec![
-                ("New repository overview window", format!("{c}N")),
-                ("Open / clone / new repository", format!("{c}O / {c}{s}O / {c}{s}N")),
-                ("Close repository", format!("{c}W")),
-                ("Fetch / pull / push", format!("{c}{s}F / {c}{s}L / {c}{s}P")),
-                ("New branch / merge / new tag", format!("{c}{s}B / {c}{s}M / {c}{s}T")),
-                ("Show in file manager", format!("{c}{s}R")),
-                ("Commit", format!("{c}↩")),
-            ],
-        ),
-        (
-            "View",
-            vec![
-                ("Changes / history", format!("{c}1 / {c}2")),
-                ("Refresh", format!("{c}R")),
-                ("Show / hide log", format!("{c}L")),
-                ("Preferences", format!("{c},")),
-            ],
-        ),
-        (
-            "Changes file list / tree",
-            vec![
-                ("Previous / next row", "↑ / ↓".into()),
-                ("Collapse / expand folder", "← / →".into()),
-                ("Stage / unstage selected file or folder", "Space".into()),
-            ],
-        ),
-        (
-            "Diff (when not typing)",
-            vec![
-                ("Next / previous change", "n / p · j / k".into()),
-                ("Unified ⇄ side by side", "u".into()),
-                ("Collapse unchanged lines", "c".into()),
-                ("Ignore whitespace", "w".into()),
-                ("Font size", "+ / −".into()),
-            ],
-        ),
-        ("Mouse", vec![("Stage / unstage a file", "double-click".into()), ("Check out a branch", "double-click".into())]),
-    ];
-    let modal = dialog_modal(ctx, "shortcuts").show(ctx, |ui| {
-        ui.set_width(460.0);
-        dialog_title(ui, "Keyboard Shortcuts");
-        let max_h = (ctx.content_rect().height() - 200.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-            for (title, rows) in &sections {
-                section_title(ui, title);
-                egui::Grid::new(title).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                    for (action, keys) in rows {
-                        ui.label(RichText::new(*action).size(13.0));
-                        ui.label(RichText::new(keys).monospace().size(12.0).color(pal.text_dim));
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(14.0);
-            }
         });
         dialog_footer(ui, |ui| {
             if secondary_button(ui, "Close").clicked() {

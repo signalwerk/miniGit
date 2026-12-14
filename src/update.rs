@@ -44,16 +44,17 @@ pub enum State {
     Failed(String),
 }
 
+#[derive(Clone)]
 pub struct Updater {
     state: Arc<Mutex<State>>,
-    last_check: Instant,
+    last_check: Arc<Mutex<Instant>>,
 }
 
 impl Updater {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::Idle)),
-            last_check: Instant::now(),
+            last_check: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
@@ -63,14 +64,14 @@ impl Updater {
 
     fn set(state: &Arc<Mutex<State>>, ctx: &egui::Context, s: State) {
         *state.lock().unwrap() = s;
-        ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {
         if matches!(self.state(), State::Checking | State::Installing(_) | State::Installed(_)) {
             return;
         }
-        self.last_check = Instant::now();
+        *self.last_check.lock().unwrap() = Instant::now();
         Self::set(&self.state, ctx, State::Checking);
         let (state, ctx) = (self.state.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -84,7 +85,7 @@ impl Updater {
     }
 
     fn next_check_in(&self, now: Instant) -> Duration {
-        CHECK_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_check))
+        CHECK_INTERVAL.saturating_sub(now.saturating_duration_since(*self.last_check.lock().unwrap()))
     }
 
     /// Wake even an idle app at the daily deadline. Busy installs are preserved.
@@ -227,12 +228,12 @@ mod tests {
     fn daily_checks_wait_for_deadline_and_preserve_active_updates() {
         let ctx = egui::Context::default();
         let mut updater = Updater::new();
-        let start = updater.last_check;
+        let start = *updater.last_check.lock().unwrap();
         assert_eq!(updater.next_check_in(start), CHECK_INTERVAL);
         assert_eq!(updater.next_check_in(start + CHECK_INTERVAL - Duration::from_secs(1)), Duration::from_secs(1));
         assert!(updater.next_check_in(start + CHECK_INTERVAL).is_zero());
         assert!(updater.next_check_in(start + CHECK_INTERVAL * 2).is_zero());
-        updater.last_check = Instant::now() - CHECK_INTERVAL;
+        *updater.last_check.lock().unwrap() = Instant::now() - CHECK_INTERVAL;
         for state in [State::Checking, State::Installing(Manifest {
             version: "9.0.0".into(), notes_url: None, macos: None,
         }), State::Installed(PathBuf::from("MiniGit.app"))] {

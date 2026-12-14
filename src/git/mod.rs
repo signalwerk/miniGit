@@ -6,6 +6,7 @@
 //! answered by MiniGit itself acting as `GIT_ASKPASS` / `SSH_ASKPASS`
 //! (see `crate::askpass`).
 
+pub mod lines;
 pub mod parse;
 pub mod repo;
 
@@ -68,7 +69,7 @@ impl GitError {
         } else if has("has no upstream branch") || has("no upstream configured") || has("no tracking information") {
             "This branch is not connected to a remote branch yet. Push it once to set one up."
         } else if has("please tell me who you are") || has("unable to auto-detect email address") || has("empty ident name") {
-            "Git needs your name and email for commits. Set them in Preferences → Git identity."
+            "Git needs your name and email for commits. Set them in Preferences → Git → Commit identity."
         } else if has("would be overwritten by") {
             "You have local changes that would be lost. Commit or discard them first."
         } else if has("you have unstaged changes") || has("cannot pull with rebase") {

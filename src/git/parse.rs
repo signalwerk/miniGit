@@ -272,8 +272,10 @@ pub struct Remote {
 pub fn remotes(raw: &str) -> Vec<Remote> {
     let mut out: Vec<Remote> = Vec::new();
     for line in raw.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(name), Some(url)) = (it.next(), it.next()) else { continue };
+        // Local remote paths can contain spaces, including the literal text "(fetch)".
+        let Some((name, value)) = line.split_once('\t') else { continue };
+        if value.ends_with(" (push)") { continue; }
+        let url = value.rsplit_once(" (fetch)").map_or(value, |(url, _)| url);
         if !out.iter().any(|r| r.name == name) {
             out.push(Remote { name: name.to_owned(), url: url.to_owned() });
         }
@@ -404,7 +406,8 @@ refs/remotes/origin/feature/x\0origin/feature/x\0\0\0 \0def\0Other\n";
         assert_eq!(repo_name_from_url("/local/path/repo"), "repo");
         assert!(has_conflict_markers("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n"));
         assert!(!has_conflict_markers("<<<<<<< only an opener\n"));
-        let remotes = remotes("origin\thttps://x (fetch)\norigin\thttps://x (push)\nup\tgit@y (fetch)\n");
+        let remotes = remotes("origin\thttps://x (fetch)\norigin\thttps://x (push)\nup\t../my (fetch) repo (fetch)\n");
         assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[1].url, "../my (fetch) repo");
     }
 }

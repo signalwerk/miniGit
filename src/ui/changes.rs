@@ -5,8 +5,14 @@ use egui::{Align, Layout, Margin, RichText, Ui, vec2};
 use super::files::{self, FileListSettings};
 use super::{DiffSettings, hint};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
+use crate::shortcuts::{self, Command};
 use crate::git::parse::{FileStatus, Kind};
 use crate::git::repo::{RepoState, Resolution};
+
+mod navigation;
+#[cfg(test)]
+use navigation::focus_list;
+use navigation::{FileNavigation, ListKey, ListRow};
 
 pub fn ui(
     ui: &mut Ui,
@@ -19,10 +25,10 @@ pub fn ui(
     let pal = crate::theme::palette(ui.ctx());
     let Some(snap) = repo.snap.clone() else { return };
 
-    egui::Panel::left("files").resizable(true).default_size(320.0).size_range(240.0..=640.0).frame(egui::Frame::new().fill(pal.bg)).show(
+    egui::Panel::left(crate::ui::window_id(ui.ctx(), "files")).resizable(true).default_size(320.0).size_range(240.0..=640.0).frame(egui::Frame::new().fill(pal.bg)).show(
         ui,
         |ui| {
-            egui::Panel::bottom("commit-box")
+            egui::Panel::bottom(crate::ui::window_id(ui.ctx(), "commit-box"))
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(Margin::same(10)))
                 .show(ui, |ui| commit_box(ui, repo, &snap, intents));
             egui::CentralPanel::no_frame()
@@ -58,8 +64,14 @@ pub fn ui(
         };
         match &mut repo.diff {
             Some(view) => {
-                let file = repo.snap.as_ref().and_then(|s| s.files.iter().find(|f| f.path == sel.path()).cloned());
-                view.ui(ui, diff, |ui| diff_actions(ui, &sel, file, tools, intents));
+                let file = snap.files.iter().find(|f| f.path == sel.path());
+                let editable = matches!(sel, Selection::Unstaged(_)) && file.is_some_and(FileStatus::unstaged);
+                let selected = view.has_selection();
+                if let Some(action) = view.ui(ui, diff, editable, |ui| diff_actions(ui, &sel, file.cloned(), selected, tools, intents))
+                    && let Some(file) = file
+                {
+                    intents.push(Intent::EditLines(Box::new(view.edit(file, action))));
+                }
             }
             None => {
                 ui.add_space(60.0);
@@ -100,7 +112,7 @@ fn state_banner(ui: &mut Ui, state: RepoState, conflicts: usize, intents: &mut V
     });
 }
 
-fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, tools: ToolAvailability, intents: &mut Vec<Intent>) {
+fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, selected: bool, tools: ToolAvailability, intents: &mut Vec<Intent>) {
     let (name, _) = super::split_path(sel.path());
     ui.label(RichText::new(name).strong()).on_hover_text(sel.path());
     ui.add_space(6.0);
@@ -140,10 +152,11 @@ fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, tools: T
             }
         }
         (Selection::Unstaged(path), Some(f)) => {
-            if ui.button("Stage").clicked() {
+            let hint = "Clear the line selection to act on the entire file";
+            if ui.add_enabled(!selected, egui::Button::new("Stage")).on_disabled_hover_text(hint).clicked() {
                 intents.push(Intent::Stage(vec![path.clone()]));
             }
-            if ui.button("Discard…").clicked() {
+            if ui.add_enabled(!selected, egui::Button::new("Discard…")).on_disabled_hover_text(hint).clicked() {
                 intents.push(Intent::Discard(f));
             }
         }
@@ -176,6 +189,8 @@ fn visible_files(snap: &crate::git::repo::Snapshot, show_unchanged: bool) -> Vec
 
 fn file_lists(ui: &mut Ui, repo: &Repo, lists: &mut FileListSettings, tools: ToolAvailability, intents: &mut Vec<Intent>) {
     let snap = repo.snap.as_ref().unwrap();
+    // A line selection owns Escape. Don't let Space stage its entire file either.
+    let implicit_focus = repo.diff.as_ref().is_none_or(|v| !v.has_selection());
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut lists.tree, "Tree view").on_hover_text("Group files into collapsible folders");
         if ui.checkbox(&mut lists.show_unchanged, "Show unchanged").on_hover_text("Include unchanged tracked files").changed()
@@ -191,7 +206,7 @@ fn file_lists(ui: &mut Ui, repo: &Repo, lists: &mut FileListSettings, tools: Too
         staging_control(ui, &group, true, intents);
         let staged = snap.files.iter().filter(|f| f.staged()).count();
         ui.label(RichText::new(format!("{} files · {staged} staged", files.len())).size(12.0))
-            .on_hover_text("Arrows navigate; Space stages / unstages. Status columns: staged changes, then working-tree changes.");
+            .on_hover_text("Status columns show staged changes, then working-tree changes.");
     });
     ui.add_space(4.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -199,38 +214,8 @@ fn file_lists(ui: &mut Ui, repo: &Repo, lists: &mut FileListSettings, tools: Too
         if files.is_empty() {
             hint(ui, "No changed files");
         }
-        ui.push_id(&repo.root, |ui| file_tree(ui, &files, repo.selection.as_ref(), lists.tree, tools, intents));
+        ui.push_id(&repo.root, |ui| file_tree(ui, &files, repo.selection.as_ref(), lists.tree, implicit_focus, tools, intents));
     });
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ListKey {
-    File(String),
-    Folder(String),
-}
-
-impl ListKey {
-    fn path(&self) -> &str {
-        match self {
-            Self::File(path) | Self::Folder(path) => path,
-        }
-    }
-    fn parent(&self) -> Option<Self> {
-        self.path().rsplit_once('/').map(|(parent, _)| Self::Folder(parent.to_owned()))
-    }
-}
-
-#[derive(Clone, Default)]
-struct FileNavigation {
-    selected: Option<ListKey>,
-    last_file: Option<String>,
-}
-
-struct ListRow {
-    key: ListKey,
-    rect: egui::Rect,
-    indices: Vec<usize>,
-    folder: Option<(egui::Id, bool)>,
 }
 
 fn file_tree(
@@ -238,20 +223,15 @@ fn file_tree(
     files: &[FileStatus],
     selection: Option<&Selection>,
     tree: bool,
+    implicit_focus: bool,
     tools: ToolAvailability,
     intents: &mut Vec<Intent>,
 ) {
     let focus_id = ui.make_persistent_id("file-navigation");
     ui.interact(ui.available_rect_before_wrap(), focus_id, egui::Sense::focusable_noninteractive());
-    let mut navigation = ui.ctx().data_mut(|data| data.get_temp::<FileNavigation>(focus_id)).unwrap_or_default();
-    let selected_file = selection.map(|s| s.path().to_owned());
-    let focused = ui.memory(|memory| memory.has_focus(focus_id));
-    if navigation.last_file != selected_file {
-        if !focused || !matches!(navigation.selected, Some(ListKey::Folder(_))) {
-            navigation.selected = selected_file.clone().map(ListKey::File);
-        }
-        navigation.last_file = selected_file;
-    }
+    let mut navigation = ui.ctx().data_mut(|data| data.remove_temp::<FileNavigation>(focus_id)).unwrap_or_default();
+    navigation.sync_preview(selection);
+    let mut row_actions = Vec::new();
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let mut rows = Vec::new();
@@ -259,8 +239,8 @@ fn file_tree(
         files::Entry::File { index, tree } => {
             let file = &files[index];
             let key = ListKey::File(file.path.clone());
-            let highlight = (navigation.selected.as_ref() == Some(&key)).then(|| Selection::for_file(file));
-            let response = ui.push_id(&file.path, |ui| file_entry(ui, highlight.as_ref(), file, tree, tools, intents)).inner;
+            let highlight = navigation.selected.contains(&key);
+            let response = ui.push_id(&file.path, |ui| file_entry(ui, highlight, file, tree, tools, &mut row_actions)).inner;
             rows.push(ListRow { key, rect: response.rect, indices: vec![index], folder: None });
         }
         files::Entry::Folder { name, path, id, indices } => {
@@ -268,159 +248,31 @@ fn file_tree(
             let content_left = ui.cursor().left();
             let background = ui.painter().add(egui::Shape::Noop);
             let children: Vec<&FileStatus> = indices.iter().map(|i| &files[*i]).collect();
-            staging_control(ui, &children, false, intents);
+            staging_control(ui, &children, false, &mut row_actions);
             let (staged, unstaged) = aggregate_status(&children);
-            status_cell(ui, staged, "Staged changes in this folder", None, intents);
-            status_cell(ui, unstaged, "Working-tree changes in this folder", None, intents);
+            status_cell(ui, staged, "Staged changes in this folder", None, &mut row_actions);
+            status_cell(ui, unstaged, "Working-tree changes in this folder", None, &mut row_actions);
             ui.add(egui::Label::new(name).truncate().selectable(false));
-            let rect = ui.min_rect();
-            if navigation.selected.as_ref() == Some(&key) {
-                let highlight = egui::Rect::from_min_max(egui::pos2(content_left, rect.top()), rect.max);
-                ui.painter().set(background, egui::Shape::rect_filled(highlight, 4.0, crate::theme::palette(ui.ctx()).accent_bg));
+            let rect = ui.min_rect().with_min_x(content_left).with_max_x(ui.max_rect().right());
+            if navigation.selected.contains(&key) {
+                ui.painter().set(background, egui::Shape::rect_filled(rect, 4.0, crate::theme::palette(ui.ctx()).accent_bg));
             }
-            let open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true).is_open();
-            rows.push(ListRow { key, rect, indices: indices.to_vec(), folder: Some((id, open)) });
+            rows.push(ListRow { key, rect, indices: indices.to_vec(), folder: Some(id) });
         }
     });
-    // Collapsing animations can still paint children of a closed folder. Skip those for navigation.
-    for row in &mut rows {
-        if let Some((id, open)) = &mut row.folder {
-            *open = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), *id, true).is_open();
-        }
+    let available = ui.is_enabled() && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+        && !popup_was_open && !egui::Popup::is_any_open(ui.ctx());
+    if available {
+        navigation.interact(ui, focus_id, &mut rows, files, &mut row_actions, implicit_focus);
     }
-    let closed: std::collections::HashSet<_> =
-        rows.iter().filter(|r| matches!(r.folder, Some((_, false)))).map(|r| r.key.path().to_owned()).collect();
-    rows.retain(|row| {
-        let mut parent = row.key.path().rsplit_once('/').map(|(parent, _)| parent);
-        while let Some(path) = parent {
-            if closed.contains(path) {
-                return false;
-            }
-            parent = path.rsplit_once('/').map(|(parent, _)| parent);
-        }
-        true
-    });
-    reconcile_navigation(&mut navigation, &rows, selection);
-    let available =
-        ui.is_enabled() && ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) && !popup_was_open && !egui::Popup::is_any_open(ui.ctx());
-    if available
-        && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
-        && let Some(pos) = ui.ctx().pointer_interact_pos().filter(|p| ui.clip_rect().contains(*p))
-        && let Some(row) = rows.iter().find(|r| r.rect.contains(pos))
+    intents.extend(row_actions);
+    if let Some(row) = rows.iter().find(|r| navigation.focus.as_ref() == Some(&r.key))
+        && (!navigation.selected.contains(&row.key) || navigation.selected.len() > 1)
     {
-        navigation.selected = Some(row.key.clone());
-        focus_list(ui, focus_id);
-        select_list_row(row, files, intents);
-    }
-    let active = ui.memory(|m| m.has_focus(focus_id) || m.focused().is_none());
-    if available && active && !ui.ctx().text_edit_focused() {
-        let keys = ui.input_mut(|input| {
-            let keys: Vec<_> = input
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
-                        if modifiers.is_none()
-                            && matches!(
-                                key,
-                                egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Space
-                            ) =>
-                    {
-                        Some((*key, *repeat))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for (key, _) in &keys {
-                input.consume_key(egui::Modifiers::NONE, *key);
-            }
-            keys
-        });
-        for (key, repeat) in keys {
-            focus_list(ui, focus_id);
-            if key == egui::Key::Space {
-                if !repeat && let Some(row) = rows.iter().find(|r| Some(&r.key) == navigation.selected.as_ref()) {
-                    let group: Vec<_> = row.indices.iter().map(|i| &files[*i]).collect();
-                    if let Some(action) = staging_state(&group, false).2 {
-                        intents.push(action);
-                    }
-                }
-            } else if navigate_rows(ui, &mut navigation, &rows, key) {
-                if let Some(row) = rows.iter().find(|r| Some(&r.key) == navigation.selected.as_ref()) {
-                    select_list_row(row, files, intents);
-                    ui.scroll_to_rect(row.rect, None);
-                }
-                ui.ctx().request_repaint();
-            }
-        }
+        let stroke = egui::Stroke::new(1.0, crate::theme::palette(ui.ctx()).accent);
+        ui.painter().rect_stroke(row.rect, 4.0, stroke, egui::StrokeKind::Inside);
     }
     ui.ctx().data_mut(|data| data.insert_temp(focus_id, navigation));
-}
-
-fn focus_list(ui: &mut Ui, id: egui::Id) {
-    ui.memory_mut(|m| {
-        if !m.has_focus(id) {
-            m.request_focus(id);
-        }
-        // Cancel egui's default directional focus traversal for keys handled by this list.
-        m.move_focus(egui::FocusDirection::None);
-        m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() });
-    });
-}
-
-fn reconcile_navigation(navigation: &mut FileNavigation, rows: &[ListRow], selection: Option<&Selection>) {
-    let mut target = navigation.selected.clone();
-    while let Some(key) = target {
-        if rows.iter().any(|row| row.key == key) {
-            navigation.selected = Some(key);
-            return;
-        }
-        target = key.parent();
-    }
-    navigation.selected = selection.map(|s| ListKey::File(s.path().to_owned())).filter(|key| rows.iter().any(|row| &row.key == key));
-}
-
-fn select_list_row(row: &ListRow, files: &[FileStatus], intents: &mut Vec<Intent>) {
-    if let ListKey::File(path) = &row.key {
-        let selection = Selection::for_file(&files[row.indices[0]]);
-        if !intents.iter().any(|i| matches!(i, Intent::Select(s) if s.path() == path)) {
-            intents.push(Intent::Select(selection));
-        }
-    }
-}
-
-fn navigate_rows(ui: &mut Ui, navigation: &mut FileNavigation, rows: &[ListRow], key: egui::Key) -> bool {
-    let current = rows.iter().position(|row| Some(&row.key) == navigation.selected.as_ref());
-    let target = match key {
-        egui::Key::ArrowDown => Some(current.map_or(0, |i| (i + 1).min(rows.len().saturating_sub(1)))),
-        egui::Key::ArrowUp => Some(current.map_or(rows.len().saturating_sub(1), |i| i.saturating_sub(1))),
-        egui::Key::ArrowLeft | egui::Key::ArrowRight => {
-            let Some(index) = current else { return false };
-            let row = &rows[index];
-            let right = key == egui::Key::ArrowRight;
-            if let Some((id, open)) = row.folder
-                && open != right
-            {
-                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-                state.set_open(right);
-                state.store(ui.ctx());
-                return true;
-            }
-            if right {
-                rows.get(index + 1).filter(|next| next.key.path().starts_with(&format!("{}/", row.key.path()))).map(|_| index + 1)
-            } else {
-                row.key.parent().and_then(|parent| rows.iter().position(|r| r.key == parent))
-            }
-        }
-        _ => None,
-    };
-    if let Some(row) = target.and_then(|i| rows.get(i)) {
-        let changed = navigation.selected.as_ref() != Some(&row.key);
-        navigation.selected = Some(row.key.clone());
-        changed
-    } else {
-        false
-    }
 }
 
 /// Mixed checkboxes stage the remaining changes. Fully checked ones unstage.
@@ -448,13 +300,10 @@ fn staging_control(ui: &mut Ui, files: &[&FileStatus], all: bool, intents: &mut 
     let mut checked = fully_staged;
     let response = ui.add_enabled(action.is_some(), egui::Checkbox::without_text(&mut checked).indeterminate(partial));
     let response = response
-        .on_hover_text(if fully_staged {
-            "Unstage  (Space)"
-        } else if partial {
-            "Partly staged. Click or press Space to stage the remaining changes. Right-click a file to unstage it."
-        } else {
-            "Stage  (Space)"
-        })
+        .on_hover_text(shortcuts::current(ui.ctx()).0.tip(
+            Command::Row(egui::Key::Space, egui::Modifiers::NONE),
+            if fully_staged { "Unstage" } else if partial { "Partly staged. Click to stage remaining changes." } else { "Stage" },
+        ))
         .on_disabled_hover_text("No changes to stage, or conflicts need resolution first");
     if response.changed()
         && let Some(action) = action
@@ -527,7 +376,7 @@ fn status_cell(ui: &mut Ui, code: char, tip: &str, selection: Option<Selection>,
 
 fn file_entry(
     ui: &mut Ui,
-    selection: Option<&Selection>,
+    selected: bool,
     f: &FileStatus,
     tree: bool,
     tools: ToolAvailability,
@@ -535,7 +384,6 @@ fn file_entry(
 ) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
     let sel = Selection::for_file(f);
-    let selected = selection.is_some_and(|s| s.path() == f.path);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
     if selected {
         ui.painter().rect_filled(rect, 4.0, pal.accent_bg);
@@ -573,9 +421,6 @@ fn file_entry(
         child.add(egui::Label::new(RichText::new(folder).size(11.5).color(pal.text_dim)).truncate().selectable(false));
     }
     let control_clicked = stage.clicked() || staged.clicked() || unstaged.clicked();
-    if response.clicked() && !control_clicked {
-        intents.push(Intent::Select(sel.clone()));
-    }
     if response.double_clicked() && !control_clicked {
         if f.kind == Kind::Conflict && tools.merge {
             intents.push(Intent::MergeTool(f.clone()));
@@ -693,7 +538,7 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
             egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(pal.accent).min_size(vec2(width, 30.0));
         if ui
             .add_enabled(enabled, button)
-            .on_hover_text(format!("{}↩", super::cmd()))
+            .on_hover_text(shortcuts::current(ui.ctx()).0.tip(Command::Commit, "Commit"))
             .on_disabled_hover_text(if conflicts > 0 {
                 "Resolve all conflicts first"
             } else if !has_subject {
@@ -711,6 +556,7 @@ fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Key, Modifiers};
 
     fn file(path: &str, x: char, y: char, kind: Kind) -> FileStatus {
         FileStatus { path: path.into(), orig: None, x, y, kind }
@@ -723,12 +569,17 @@ mod tests {
         tree: bool,
         time: f64,
         focus_next: bool,
+        implicit_focus: bool,
+        state: FileNavigation,
     }
 
     impl ListHarness {
         fn new(files: Vec<FileStatus>, tree: bool) -> Self {
             let selection = files.first().map(Selection::for_file);
-            Self { ctx: egui::Context::default(), files, selection, tree, time: 0.0, focus_next: true }
+            Self {
+                ctx: egui::Context::default(), files, selection, tree, time: 0.0, focus_next: true,
+                implicit_focus: true, state: FileNavigation::default(),
+            }
         }
 
         fn frame(
@@ -756,7 +607,7 @@ mod tests {
                             response.request_focus();
                         }
                     }
-                    let shown = egui::ScrollArea::vertical().id_salt("test-file-navigation").max_height(85.0).show(ui, |ui| {
+                    let shown = egui::ScrollArea::vertical().id_salt("test-file-navigation").auto_shrink([false, false]).max_height(110.0).show(ui, |ui| {
                         let id = ui.make_persistent_id("file-navigation");
                         if self.focus_next {
                             focus_list(ui, id);
@@ -766,10 +617,11 @@ mod tests {
                             &self.files,
                             self.selection.as_ref(),
                             self.tree,
+                            self.implicit_focus,
                             ToolAvailability { diff: false, merge: false },
                             &mut intents,
                         );
-                        navigation = ui.ctx().data(|data| data.get_temp::<FileNavigation>(id)).and_then(|n| n.selected);
+                        navigation = ui.ctx().data(|data| data.get_temp::<FileNavigation>(id));
                     });
                     scroll = shown.state.offset.y;
                     if modal {
@@ -782,16 +634,177 @@ mod tests {
             output.textures_delta.clear();
             self.focus_next = false;
             for intent in &intents {
-                if let Intent::Select(selection) = intent {
-                    self.selection = Some(selection.clone());
+                match intent {
+                    Intent::Select(selection) => self.selection = Some(selection.clone()),
+                    Intent::ClearFileSelection => self.selection = None,
+                    _ => {}
                 }
             }
-            (intents, navigation, scroll)
+            self.state = navigation.unwrap();
+            (intents, self.state.focus.clone(), scroll)
         }
 
         fn key(&mut self, key: egui::Key) -> (Vec<Intent>, Option<ListKey>, f32) {
             self.frame(key_events(key), None, false)
         }
+
+        fn press(&mut self, key: Key, modifiers: Modifiers) -> Vec<Intent> {
+            let mut events = key_events(key);
+            for event in &mut events {
+                if let egui::Event::Key { modifiers: m, .. } = event {
+                    *m = modifiers;
+                }
+            }
+            self.frame(events, None, false).0
+        }
+
+        fn click(&mut self, x: f32, y: f32, modifiers: Modifiers) -> Vec<Intent> {
+            let pos = egui::pos2(x, y);
+            let click = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers };
+            self.frame(vec![egui::Event::PointerMoved(pos), click(true)], None, false);
+            self.frame(vec![click(false)], None, false).0
+        }
+
+        fn check(&self, selected: &[&str], anchor: Option<&str>, focus: Option<&str>) {
+            let key = |path: &str| match path.strip_suffix('/') {
+                Some(dir) => ListKey::Folder(dir.into()),
+                None => ListKey::File(path.into()),
+            };
+            assert_eq!(self.state.selected, selected.iter().map(|p| key(p)).collect());
+            assert_eq!(self.state.anchor, anchor.map(key));
+            assert_eq!(self.state.focus, focus.map(key));
+        }
+    }
+
+    fn list(paths: &[&str], tree: bool) -> ListHarness {
+        let mut list = ListHarness::new(paths.iter().map(|p| file(p, '.', 'M', Kind::Tracked)).collect(), tree);
+        list.frame(vec![], None, false);
+        list
+    }
+
+    #[test]
+    fn click_modifiers_and_empty_space_share_focus_with_arrows() {
+        let mut l = list(&["a", "b", "c"], false);
+        l.click(150.0, 42.0, Modifiers::NONE);
+        l.check(&["b"], Some("b"), Some("b"));
+        l.click(150.0, 68.0, Modifiers::COMMAND);
+        l.check(&["b", "c"], Some("c"), Some("c"));
+        l.click(150.0, 68.0, Modifiers::COMMAND);
+        l.check(&["b"], Some("c"), Some("c"));
+        l.click(150.0, 14.0, Modifiers::SHIFT);
+        l.check(&["a", "b", "c"], Some("c"), Some("a"));
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.check(&["b", "c"], Some("c"), Some("b"));
+        l.click(150.0, 14.0, Modifiers::NONE);
+        l.click(150.0, 68.0, Modifiers::COMMAND);
+        l.click(150.0, 42.0, Modifiers::COMMAND | Modifiers::SHIFT);
+        l.check(&["a", "b", "c"], Some("c"), Some("b"));
+        l.click(150.0, 102.0, Modifiers::NONE);
+        l.check(&[], None, None);
+        assert!(l.selection.is_none());
+        l.click(150.0, 42.0, Modifiers::SHIFT);
+        l.check(&["b"], Some("b"), Some("b"));
+    }
+
+    #[test]
+    fn remapped_range_navigation_uses_the_original_gesture() {
+        let mut l = list(&["a", "b", "c"], false);
+        let mut bindings = shortcuts::Bindings::default();
+        bindings.assign(Command::Row(Key::ArrowDown, Modifiers::SHIFT), Some(shortcuts::chord(Key::F6, Modifiers::NONE))).unwrap();
+        bindings.publish(&l.ctx, false);
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.check(&["a"], Some("a"), Some("a"));
+        l.key(Key::F6);
+        l.check(&["a", "b"], Some("a"), Some("b"));
+    }
+
+    #[test]
+    fn modified_clicks_select_without_staging_and_diff_focus_keeps_escape() {
+        let mut l = list(&["a", "b", "c"], false);
+        let intents = l.click(14.0, 42.0, Modifiers::COMMAND);
+        assert!(matches!(intents.as_slice(), [Intent::Select(Selection::Unstaged(path))] if path == "b"));
+        l.check(&["a", "b"], Some("b"), Some("b"));
+        l.implicit_focus = false;
+        l.ctx.memory_mut(|memory| memory.stop_text_input());
+        assert!(l.key(Key::Escape).0.is_empty());
+        assert!(l.key(Key::Space).0.is_empty());
+        l.check(&["a", "b"], Some("b"), Some("b"));
+    }
+
+    #[test]
+    fn additive_ranges_shrink_cross_anchor_and_keep_prior_selection() {
+        let mut l = list(&["a", "b", "c", "d", "e"], false);
+        let add = Modifiers::COMMAND | Modifiers::SHIFT;
+        l.press(Key::ArrowDown, Modifiers::COMMAND);
+        l.press(Key::ArrowDown, Modifiers::COMMAND);
+        l.check(&["a"], Some("a"), Some("c"));
+        assert_eq!(l.selection.as_ref().map(Selection::path), Some("a"));
+        l.press(Key::Space, Modifiers::COMMAND);
+        l.check(&["a", "c"], Some("c"), Some("c"));
+        l.press(Key::ArrowDown, add | Modifiers::ALT);
+        l.check(&["a", "c", "d", "e"], Some("c"), Some("e"));
+        l.press(Key::ArrowUp, add);
+        l.check(&["a", "c", "d"], Some("c"), Some("d"));
+        l.press(Key::ArrowUp, add);
+        l.press(Key::ArrowUp, add);
+        l.check(&["a", "b", "c"], Some("c"), Some("b"));
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.check(&["c"], Some("c"), Some("c"));
+        l.press(Key::A, Modifiers::COMMAND);
+        l.check(&["a", "b", "c", "d", "e"], Some("c"), Some("c"));
+        l.key(Key::Escape);
+        l.check(&[], None, None);
+        l.press(Key::ArrowUp, Modifiers::COMMAND);
+        l.check(&[], None, Some("e"));
+        l.press(Key::ArrowUp, Modifiers::SHIFT);
+        l.check(&["d", "e"], Some("e"), Some("d"));
+        l.press(Key::ArrowUp, Modifiers::ALT);
+        l.key(Key::ArrowUp);
+        l.check(&["a"], Some("a"), Some("a"));
+        l.key(Key::Escape);
+        l.key(Key::ArrowDown);
+        l.check(&["a"], Some("a"), Some("a"));
+    }
+
+    #[test]
+    fn disclosure_is_independent_and_collapse_only_prunes_hidden_rows() {
+        let mut l = list(&["src/a", "z"], true);
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.check(&["src/a", "z"], Some("src/a"), Some("z"));
+        l.click(10.0, 10.0, Modifiers::NONE);
+        l.check(&["z"], Some("src/"), Some("z"));
+        l.click(10.0, 10.0, Modifiers::NONE);
+        l.check(&["z"], Some("src/"), Some("z"));
+        l.press(Key::ArrowUp, Modifiers::COMMAND);
+        l.check(&["z"], Some("src/"), Some("src/a"));
+        l.click(10.0, 10.0, Modifiers::NONE);
+        l.check(&["z"], Some("src/"), Some("src/"));
+        l.press(Key::A, Modifiers::COMMAND);
+        l.check(&["src/", "z"], Some("src/"), Some("src/"));
+        l.key(Key::ArrowRight);
+        l.frame(vec![], None, false);
+        l.check(&["src/", "z"], Some("src/"), Some("src/"));
+    }
+
+    #[test]
+    fn recursive_disclosure_reaches_folders_inside_closed_ancestors() {
+        let mut l = list(&["p/q/r/a", "p/b", "z"], true);
+        l.press(Key::ArrowUp, Modifiers::ALT);
+        l.press(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+        l.check(&["p/", "p/q/", "p/q/r/", "p/q/r/a", "p/b", "z"], Some("p/"), Some("z"));
+        l.press(Key::ArrowUp, Modifiers::COMMAND | Modifiers::ALT);
+        l.press(Key::ArrowLeft, Modifiers::ALT);
+        l.frame(vec![], None, false);
+        l.check(&["p/", "z"], Some("p/"), Some("p/"));
+        l.key(Key::ArrowRight);
+        l.press(Key::A, Modifiers::COMMAND);
+        l.check(&["p/", "p/q/", "p/b", "z"], Some("p/"), Some("p/"));
+        l.key(Key::ArrowLeft);
+        l.press(Key::ArrowRight, Modifiers::ALT);
+        l.press(Key::A, Modifiers::COMMAND);
+        l.check(&["p/", "p/q/", "p/q/r/", "p/q/r/a", "p/b", "z"], Some("p/"), Some("p/"));
+        l.key(Key::ArrowRight);
+        l.check(&["p/q/"], Some("p/q/"), Some("p/q/"));
     }
 
     fn key_events(key: egui::Key) -> Vec<egui::Event> {
@@ -985,7 +998,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    row = file_entry(ui, None, &f, false, ToolAvailability { diff: false, merge: false }, &mut intents).rect;
+                    row = file_entry(ui, false, &f, false, ToolAvailability { diff: false, merge: false }, &mut intents).rect;
                 },
             );
             let badges: Vec<_> = output
