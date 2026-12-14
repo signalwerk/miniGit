@@ -150,8 +150,9 @@ Use **Up/Down** to move between rows and **Option-Up/Down** to jump to the first
 or last row. **Left/Right** collapse or expand a folder, or move to its parent or
 first child. Add **Option** to collapse or expand recursively. **Cmd** moves focus
 without changing the selection. **Shift** and **Cmd-Shift** extend ranges as with
-the mouse. **Cmd-Space** toggles the focused row. **Space** applies its staging
-checkbox. On Linux use Ctrl for Cmd and Alt for Option.
+the mouse. **Cmd-Space** toggles the focused row. **Space** stages all remaining
+changes in the selected files and folders. If everything selected is already
+staged, **Space** unstages the selection. On Linux use Ctrl for Cmd and Alt for Option.
 
 The two status badges show **staged** and **working-tree** changes. Click a badge to
 inspect that version. For partially staged files, the diff toolbar also switches
@@ -179,6 +180,11 @@ Click a local branch, remote branch, or tag in the sidebar to see its history wi
 checking it out. The selected reference is highlighted. Double-click a branch to check
 it out, or use its context menu. **All branches** shows the combined history;
 `Mod+2` returns to History and `Mod+1` returns to Changes.
+
+Drag across text in a commit’s diff, then press **Cmd+C** (**Ctrl+C** on Linux)
+or click **Copy**. In **Split**, the selection stays on the side where you started.
+Copy preserves tabs and skips line numbers, diff markers and collapsed lines.
+Press **Esc** to clear the selection.
 
 ## Merge branches
 
@@ -244,7 +250,7 @@ The table shows the defaults. `Mod` means Command (`⌘`) on macOS and Ctrl on o
 | Changes: select all visible / clear | `Mod+A` / `Esc` |
 | Changes: toggle focused row | `Mod+Space` |
 | Changes tree: collapse / expand folder | `←` / `→` |
-| Changes: stage / unstage focused row | `Space` |
+| Changes: stage / unstage selection | `Space` |
 | Diff: next / previous change | `n` `p` (or `j` `k`) |
 | Diff: unified ⇄ side by side / collapse / whitespace | `u` / `c` / `w` |
 | Diff: font size | `+` `−` |

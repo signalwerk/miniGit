@@ -2,6 +2,7 @@
 
 use egui::{Align, Layout, Margin, RichText, Ui, vec2};
 
+use super::diff_view::DiffMode;
 use super::files::{self, FileListSettings};
 use super::{DiffSettings, hint};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
@@ -66,8 +67,9 @@ pub fn ui(
             Some(view) => {
                 let file = snap.files.iter().find(|f| f.path == sel.path());
                 let editable = matches!(sel, Selection::Unstaged(_)) && file.is_some_and(FileStatus::unstaged);
+                let mode = if editable { DiffMode::EditLines } else { DiffMode::ReadOnly };
                 let selected = view.has_selection();
-                if let Some(action) = view.ui(ui, diff, editable, |ui| diff_actions(ui, &sel, file.cloned(), selected, tools, intents))
+                if let Some(action) = view.ui(ui, diff, mode, |ui| diff_actions(ui, &sel, file.cloned(), selected, tools, intents))
                     && let Some(file) = file
                 {
                     intents.push(Intent::EditLines(Box::new(view.edit(file, action))));
@@ -812,6 +814,40 @@ mod tests {
             .into_iter()
             .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
             .collect()
+    }
+
+    #[test]
+    fn space_stages_the_selection_even_when_focus_moves_elsewhere() {
+        let mut l = list(&["a", "b", "c"], false);
+        l.click(150.0, 68.0, Modifiers::COMMAND);
+        l.press(Key::ArrowUp, Modifiers::COMMAND);
+        l.check(&["a", "c"], Some("c"), Some("b"));
+        assert!(matches!(l.key(Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["a", "c"]));
+        l.files[0].x = 'M';
+        l.files[0].y = '.';
+        l.files[2].x = 'M';
+        assert!(matches!(l.key(Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["c"]));
+        l.files[2].y = '.';
+        assert!(matches!(l.key(Key::Space).0.as_slice(), [Intent::Unstage(paths)] if paths == &["a", "c"]));
+    }
+
+    #[test]
+    fn space_handles_overlapping_folders_and_select_all_without_focus() {
+        let mut l = list(&["src/api/a", "src/b", "src/conflict", "src/unchanged", "z"], true);
+        l.files[2] = file("src/conflict", 'U', 'U', Kind::Conflict);
+        l.files[3] = file("src/unchanged", '.', '.', Kind::Tracked);
+        l.press(Key::ArrowUp, Modifiers::ALT);
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.press(Key::ArrowDown, Modifiers::SHIFT);
+        l.check(&["src/", "src/api/", "src/api/a"], Some("src/"), Some("src/api/a"));
+        assert!(matches!(l.key(Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["src/api/a", "src/b"]));
+        l.key(Key::Escape);
+        l.press(Key::ArrowDown, Modifiers::COMMAND);
+        assert!(l.key(Key::Space).0.is_empty());
+        l.key(Key::Escape);
+        l.press(Key::A, Modifiers::COMMAND);
+        assert!(l.state.focus.is_none());
+        assert!(matches!(l.key(Key::Space).0.as_slice(), [Intent::Stage(paths)] if paths == &["src/api/a", "src/b", "z"]));
     }
 
     #[test]

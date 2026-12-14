@@ -1,7 +1,7 @@
 //! Finder-style selection for the visible rows in Changes. File paths survive
 //! refreshes and row reordering. The diff previews one selected file at a time.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use egui::{Event, Id, Key, Modifiers, Ui, collapsing_header::CollapsingState};
 
@@ -104,6 +104,17 @@ impl FileNavigation {
         self.focus = None;
         self.anchor = None;
         self.additive_base = None;
+    }
+
+    fn staging_action(&self, rows: &[ListRow], files: &[FileStatus]) -> Option<Intent> {
+        // A selected folder and its selected descendants may cover the same files.
+        let indices: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| self.selected.contains(&row.key))
+            .flat_map(|row| row.indices.iter().copied())
+            .collect();
+        let group: Vec<_> = indices.into_iter().map(|i| &files[i]).collect();
+        staging_state(&group, false).2
     }
 
     fn reconcile(&mut self, ui: &Ui, rows: &mut Vec<ListRow>) {
@@ -212,18 +223,15 @@ impl FileNavigation {
                         self.selected = rows.iter().map(|row| row.key.clone()).collect();
                         self.additive_base = None;
                     }
-                    Key::Space if !repeat => {
+                    Key::Space if modifiers.command && !repeat => {
                         if let Some(index) = current {
-                            let row = &rows[index];
-                            if modifiers.command {
-                                self.toggle(&row.key);
-                                follow = true;
-                            } else {
-                                let group: Vec<_> = row.indices.iter().map(|i| &files[*i]).collect();
-                                if let Some(action) = staging_state(&group, false).2 {
-                                    intents.push(action);
-                                }
-                            }
+                            self.toggle(&rows[index].key);
+                            follow = true;
+                        }
+                    }
+                    Key::Space if !repeat => {
+                        if let Some(action) = self.staging_action(rows, files) {
+                            intents.push(action);
                         }
                     }
                     Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {

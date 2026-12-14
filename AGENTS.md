@@ -101,6 +101,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   deletions and insertions independently, Split picks paired rows. `git/lines.rs`
   uses the displayed pairing, rechecks index and worktree bytes after confirmation,
   then runs `git apply --cached` for stage or `git apply` for discard.
+- **History diff:** keep text selection separate from staging. Endpoints track
+  display rows, source bytes and tab-expanded glyph columns. Rebuilds clear them.
+  Copy skips folds and filler cells and stays in the starting Split pane.
 - **Branch drag and drop:** sidebar branch rows use `Sense::click_and_drag` and a
   repository-scoped `BranchDrag` payload. Only the current local branch accepts a
   drop; it emits `Intent::Merge` to open the existing dialog before merging.
@@ -118,8 +121,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   `ui/changes/navigation.rs` tracks selected rows, anchor, focus and the pre-range
   selection independently of the single diff preview. Collapse prunes hidden rows.
   Folder IDs derive from the list and full path so recursive actions reach hidden
-  folders. Explicit clearing survives refresh. Space stages the focused row, Cmd+Space
-  toggles selection. Cancel egui's directional focus traversal when consuming arrows.
+  folders. Explicit clearing survives refresh. Space applies checkbox logic once to
+  the deduplicated selection (literal Git paths). Cmd+Space toggles only the focused
+  row. Cancel egui's directional focus traversal when consuming arrows.
 - **History navigation:** click local/remote branches or tags to browse their scoped
   history without checkout; no History sidebar row. `Repo.history_ref` stores a fully
   qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale
@@ -173,6 +177,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 
 
 ## Release & update pipeline
+
+CI and release actions target Node.js 24. Check composite actions too when
+upgrading, since `upload-pages-artifact` pins its own `upload-artifact`.
 
 Same as MiniDiff: only `vX.Y.Z` tags (matching `Cargo.toml`) trigger
 `release.yml`. It publishes `MiniGit-macos-universal.zip` /

@@ -283,7 +283,7 @@ pub fn commit_detail(git: &Git, root: &Path, hash: &str) -> Result<CommitDetail,
 // Operations. Each returns a short success message for the status bar.
 
 pub fn stage(git: &Git, root: &Path, paths: &[String]) -> Result<String, GitError> {
-    git.cmd(root).args(["add", "-A", "--"]).args(paths).run()?;
+    git.cmd(root).args(["--literal-pathspecs", "add", "-A", "--"]).args(paths).run()?;
     Ok(plural(paths.len(), "file", "staged"))
 }
 
@@ -294,9 +294,9 @@ pub fn stage_all(git: &Git, root: &Path) -> Result<String, GitError> {
 
 pub fn unstage(git: &Git, root: &Path, paths: &[String], unborn: bool) -> Result<String, GitError> {
     if unborn {
-        git.cmd(root).args(["rm", "--cached", "-r", "-q", "--"]).args(paths).run()?;
+        git.cmd(root).args(["--literal-pathspecs", "rm", "--cached", "-r", "-q", "--"]).args(paths).run()?;
     } else {
-        git.cmd(root).args(["restore", "--staged", "--"]).args(paths).run()?;
+        git.cmd(root).args(["--literal-pathspecs", "restore", "--staged", "--"]).args(paths).run()?;
     }
     Ok(plural(paths.len(), "file", "unstaged"))
 }
@@ -635,6 +635,24 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_multiple_paths_treats_filenames_literally() {
+        let git = Git::new("", None, None);
+        let root = std::env::temp_dir().join(format!("minigit-selected-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        init(&git, &root).unwrap();
+        for path in ["a*.txt", "another.txt", "b.txt"] {
+            std::fs::write(root.join(path), "new\n").unwrap();
+        }
+        let selected = ["a*.txt".to_owned(), "b.txt".to_owned()];
+        stage(&git, &root, &selected).unwrap();
+        assert_eq!(git.cmd(&root).arg("ls-files").text().unwrap(), "a*.txt\nb.txt\n");
+        stage_all(&git, &root).unwrap();
+        unstage(&git, &root, &selected, true).unwrap();
+        assert_eq!(git.cmd(&root).arg("ls-files").text().unwrap(), "another.txt\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn editing_a_remote_preserves_other_remotes_and_explicit_push_urls() {

@@ -31,7 +31,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         name: Tag must match Cargo.toml
         run: |
@@ -47,7 +47,7 @@ jobs:
     needs: version
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -64,7 +64,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent MiniGit.app "$ZIP"
           shasum -a 256 "$ZIP" | cut -d' ' -f1 > "$ZIP.sha256"
           mkdir -p "$GITHUB_WORKSPACE/out" && mv "$ZIP" "$ZIP.sha256" "$GITHUB_WORKSPACE/out/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: out/
@@ -74,7 +74,7 @@ jobs:
     # The oldest supported runner keeps the glibc requirement low.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Native build dependencies
@@ -84,7 +84,7 @@ jobs:
         run: |
           scripts/package-linux.sh
           mkdir -p out && mv target/release/MiniGit-linux-x86_64.tar.gz* out/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: out/
@@ -100,17 +100,17 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: macos
           path: macos
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: linux
           path: linux
       - name: GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: MiniGit ${{ needs.version.outputs.version }}
           generate_release_notes: true
@@ -144,13 +144,13 @@ jobs:
           EOF
           cat site/update.json
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - name: Custom domain
         run: echo "$DOMAIN" > site/CNAME
       - name: Upload landing page and update manifest
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - name: Deploy GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

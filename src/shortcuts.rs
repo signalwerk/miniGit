@@ -86,9 +86,9 @@ pub fn definitions() -> &'static [Definition] {
         ] {
             add("View", Menu(action), name, cmd, key);
         }
-        add("Selection", Clear, "Clear file or line selection", plain, Key::Escape);
+        add("Selection", Clear, "Clear file, line or text selection", plain, Key::Escape);
         for (name, mods, key) in [
-            ("Stage or unstage focused row", plain, Key::Space),
+            ("Stage or unstage selection", plain, Key::Space),
             ("Toggle focused row", cmd, Key::Space),
             ("Select all visible rows", cmd, Key::A),
         ] {

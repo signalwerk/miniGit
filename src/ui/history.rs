@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, FontId, Margin, RichText, Sense, Ui, pos2, vec2};
 
+use super::diff_view::DiffMode;
 use super::{file_row, files};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
 use crate::git::parse::Commit;
@@ -201,7 +202,7 @@ pub fn ui(
             let Some(sel) = repo.selection.clone() else { return };
             match &mut repo.diff {
                 Some(view) => {
-                    view.ui(ui, diff, false, |ui| {
+                    view.ui(ui, diff, DiffMode::History, |ui| {
                         let (name, _) = super::split_path(sel.path());
                         ui.label(RichText::new(name).strong()).on_hover_text(sel.path());
                         ui.add_space(6.0);

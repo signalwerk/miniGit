@@ -103,12 +103,13 @@ pub fn line_job(
 }
 
 /// Paint a laid-out line into `rect`, clipped, scrolled horizontally by `h_off`.
-pub fn paint_job(painter: &Painter, rect: Rect, job: LayoutJob, h_off: f32, st: &CodeStyle) {
+pub fn paint_job(painter: &Painter, rect: Rect, job: LayoutJob, h_off: f32, st: &CodeStyle) -> std::sync::Arc<egui::Galley> {
     let galley = painter.layout_job(job);
     let y = rect.top() + ((st.row_h - galley.size().y) * 0.5).round();
     painter
         .with_clip_rect(rect.intersect(painter.clip_rect()))
-        .galley(pos2(rect.left() - h_off, y), galley, st.pal.text);
+        .galley(pos2(rect.left() - h_off, y), galley.clone(), st.pal.text);
+    galley
 }
 
 pub fn paint_line_number(painter: &Painter, rect: Rect, n: Option<usize>, color: Color32, st: &CodeStyle) {

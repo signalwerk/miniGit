@@ -14,6 +14,16 @@ use crate::highlight::{Highlights, highlight, language_name};
 use crate::text::{TextDoc, human_size};
 use crate::shortcuts::{self, Command};
 
+mod text_selection;
+use text_selection::{Pane, TextHit, TextSelection};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiffMode {
+    History,
+    EditLines,
+    ReadOnly,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item {
     /// Side by side: one diff row.
@@ -52,6 +62,7 @@ pub struct DiffView {
     opts: DiffOptions,
     items: Vec<Item>,
     selection: Selection,
+    text: TextSelection,
     items_key: Option<(bool, bool, usize, usize)>,
     hunk_items: Vec<usize>,
     expanded: HashSet<usize>,
@@ -81,6 +92,7 @@ impl DiffView {
             opts,
             items: Vec::new(),
             selection: Selection::default(),
+            text: TextSelection::default(),
             items_key: None,
             hunk_items: Vec::new(),
             expanded: HashSet::new(),
@@ -119,6 +131,7 @@ impl DiffView {
         if self.items_key.is_some_and(|k| k.0 != s.unified) {
             self.selection.items.clear();
         }
+        self.text = TextSelection::default();
         self.selection.anchor = None;
         self.selection.drag = None;
         self.items_key = Some(key);
@@ -192,7 +205,7 @@ impl DiffView {
     }
 
     /// Draw the view. `actions` adds buttons to the left of the toolbar.
-    pub fn ui(&mut self, ui: &mut Ui, s: &mut DiffSettings, editable: bool, actions: impl FnOnce(&mut Ui)) -> Option<Action> {
+    pub fn ui(&mut self, ui: &mut Ui, s: &mut DiffSettings, mode: DiffMode, actions: impl FnOnce(&mut Ui)) -> Option<Action> {
         let st = CodeStyle::new(ui.ctx(), s.font_size);
         if keys_free(ui.ctx()) {
             self.keys(ui, s, st.row_h);
@@ -204,10 +217,16 @@ impl DiffView {
             self.recompute();
         }
         self.rebuild_items(s);
-        let editable = editable && !self.old.lossy && !self.new.lossy;
-        if !editable || (self.has_selection() && !ui.ctx().text_edit_focused()
+        let editable = mode == DiffMode::EditLines && !self.old.lossy && !self.new.lossy;
+        let history = mode == DiffMode::History;
+        let clear = (self.has_selection() || self.text.selected()) && !ui.ctx().text_edit_focused()
             && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
-            && !shortcuts::take(ui.ctx(), |cmd, _| cmd == Command::Clear).is_empty()) {
+            && !shortcuts::take(ui.ctx(), |cmd, _| cmd == Command::Clear).is_empty();
+        let outside = ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !ui.max_rect().contains(p)));
+        if !history || clear || outside {
+            self.text = TextSelection::default();
+        }
+        if !editable || clear {
             self.selection = Selection::default();
         }
         if self.is_binary() {
@@ -238,7 +257,13 @@ impl DiffView {
                 })
         } else { None };
         let action = self.headers(ui, &st, s.unified).or(keyboard);
-        self.body(ui, &st, s.unified, editable);
+        self.body(ui, &st, s.unified, editable, history);
+        if self.text.selected() && keys_free(ui.ctx()) && !shortcuts::current(ui.ctx()).1
+            && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+            && ui.input(|i| i.events.contains(&egui::Event::Copy))
+        {
+            ui.ctx().copy_text(self.selected_text());
+        }
         action
     }
 
@@ -365,6 +390,14 @@ impl DiffView {
         let mut right = ui.new_child(
             egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
         );
+        if self.text.selected() {
+            if right.button("Copy").on_hover_text(format!("Copy selected text ({}C)", super::cmd())).clicked() {
+                ui.ctx().copy_text(self.selected_text());
+            }
+            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear selection"), true).clicked() {
+                self.text = TextSelection::default();
+            }
+        }
         if self.has_selection() {
             let stage = right.button("Stage Lines").on_hover_text(bindings.tip(Command::StageLines, "Stage the selected changes")).clicked();
             let discard = right.button("Discard Lines")
@@ -439,7 +472,7 @@ impl DiffView {
         None
     }
 
-    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool, editable: bool) {
+    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool, editable: bool, history: bool) {
         let pal = st.pal;
         let max_line = self.old.len().max(self.new.len());
         let gutter = st.gutter_width(max_line);
@@ -453,15 +486,20 @@ impl DiffView {
         let h_max = (self.max_chars as f32 * st.char_w + 40.0 - text_w).max(0.0);
         self.h_off = self.h_off.clamp(0.0, h_max);
         let mut toggle_fold = None;
-        let h_off = self.h_off;
         area.show_rows(ui, st.row_h, self.items.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
-            if self.selection.drag.is_some() {
+            let mut drag = None;
+            if self.selection.drag.is_some() || self.text.dragging {
                 if let Some(pos) = ui.ctx().pointer_interact_pos() {
                     let y = pos.y.clamp(body_rect.top(), body_rect.bottom().max(body_rect.top()));
                     let index = range.start + ((y - ui.cursor().top()) / st.row_h) as usize;
-                    self.extend_selection(index.min(self.items.len() - 1));
+                    let index = index.min(self.items.len() - 1);
+                    if self.text.dragging {
+                        drag = Some((index, pos.x));
+                    } else {
+                        self.extend_selection(index);
+                    }
                     if y != pos.y && ui.input(|i| i.pointer.primary_down()) {
                         let speed = ((y - pos.y) * 12.0).clamp(-900.0, 900.0);
                         let delta = speed * ui.input(|i| i.stable_dt.min(0.05));
@@ -471,12 +509,13 @@ impl DiffView {
                 }
                 if !ui.input(|i| i.pointer.primary_down()) {
                     self.selection.drag = None;
+                    self.text.dragging = false;
                 }
             }
             for index in range {
                 let item = self.items[index];
                 let fold = matches!(item, Item::Fold(..));
-                let sense = if fold { Sense::click() } else if editable { Sense::click_and_drag() } else { Sense::hover() };
+                let sense = if fold { Sense::click() } else if editable || history { Sense::click_and_drag() } else { Sense::hover() };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, st.row_h), sense);
                 if editable && !fold && response.contains_pointer() && response.enabled() && ui.input(|i| i.pointer.primary_pressed()) {
                     self.start_selection(index, ui.input(|i| i.modifiers));
@@ -491,6 +530,9 @@ impl DiffView {
                         response.clone().on_hover_text(format!("Click or drag to select changes. Shift extends, {}click toggles.", super::cmd()));
                     }
                 }
+                let hit = if history && !fold {
+                    self.text.pointer(&response, drag.filter(|(row, _)| *row == index).map(|(_, x)| x))
+                } else { None };
                 let painter = ui.painter_at(rect);
                 match item {
                     Item::Fold(start, end) => {
@@ -507,9 +549,9 @@ impl DiffView {
                             toggle_fold = Some(start);
                         }
                     }
-                    Item::Row(r) => self.paint_split_row(&painter, rect, r, gutter, h_off, st),
+                    Item::Row(r) => self.paint_split_row(&painter, rect, index, r, gutter, hit, st),
                     Item::Both(r) | Item::Old(r) | Item::New(r) => {
-                        self.paint_unified_row(&painter, rect, item, r, gutter, h_off, st)
+                        self.paint_unified_row(&painter, rect, index, r, gutter, hit, st)
                     }
                 }
             }
@@ -527,7 +569,8 @@ impl DiffView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_unified_row(&self, p: &egui::Painter, rect: Rect, item: Item, r: usize, gutter: f32, h_off: f32, st: &CodeStyle) {
+    fn paint_unified_row(&mut self, p: &egui::Painter, rect: Rect, index: usize, r: usize, gutter: f32, hit: Option<TextHit>, st: &CodeStyle) {
+        let item = self.items[index];
         let pal = st.pal;
         let row = &self.diff.rows[r];
         let (bg, gutter_bg, emph_bg, marker, marker_color) = match item {
@@ -574,18 +617,20 @@ impl DiffView {
             }
         };
         let text_rect = rect.with_min_x(gutters.right() + 18.0);
-        paint_job(p, text_rect, line_job(text, spans, emph, emph_bg, st), h_off, st);
+        let galley = paint_job(p, text_rect, line_job(text, spans, emph, emph_bg, st), self.h_off, st);
+        self.text.cell(p, index, Pane::Unified, text_rect, self.h_off, &galley, text, hit, st);
     }
 
-    fn paint_split_row(&self, p: &egui::Painter, rect: Rect, r: usize, gutter: f32, h_off: f32, st: &CodeStyle) {
+    #[allow(clippy::too_many_arguments)]
+    fn paint_split_row(&mut self, p: &egui::Painter, rect: Rect, index: usize, r: usize, gutter: f32, hit: Option<TextHit>, st: &CodeStyle) {
         let pal = st.pal;
         let row = &self.diff.rows[r];
         let half = rect.width() / 2.0;
         let sides = [
-            (rect.left(), row.left, &self.old, &self.hl_old, &row.left_emph, pal.del_bg, pal.del_gutter, pal.del_emph),
-            (rect.left() + half, row.right, &self.new, &self.hl_new, &row.right_emph, pal.add_bg, pal.add_gutter, pal.add_emph),
+            (Pane::Left, rect.left(), row.left, &self.old, &self.hl_old, &row.left_emph, pal.del_bg, pal.del_gutter, pal.del_emph),
+            (Pane::Right, rect.left() + half, row.right, &self.new, &self.hl_new, &row.right_emph, pal.add_bg, pal.add_gutter, pal.add_emph),
         ];
-        for (x, line, doc, hl, emph, bg, gutter_bg, emph_bg) in sides {
+        for (pane, x, line, doc, hl, emph, bg, gutter_bg, emph_bg) in sides {
             let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(half, rect.height()));
             let changed = row.kind != RowKind::Equal;
             let Some(l) = line else {
@@ -601,7 +646,9 @@ impl DiffView {
             paint_line_number(p, gutter_rect, Some(l + 1), if selected { pal.bg } else { pal.gutter_fg }, st);
             let text_rect = cell.with_min_x(gutter_rect.right() + 8.0);
             let emph: &[std::ops::Range<usize>] = if changed { emph } else { &[] };
-            paint_job(p, text_rect, line_job(doc.line(l), hl.line(l), emph, emph_bg, st), h_off, st);
+            let text = doc.line(l);
+            let galley = paint_job(p, text_rect, line_job(text, hl.line(l), emph, emph_bg, st), self.h_off, st);
+            self.text.cell(p, index, pane, text_rect, self.h_off, &galley, text, hit, st);
         }
         p.vline(rect.left() + half, rect.y_range(), Stroke::new(1.0, pal.border));
     }
@@ -635,7 +682,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
                 ..Default::default()
             }, |ui| {
-                action = v.ui(ui, &mut settings, true, |_| {});
+                action = v.ui(ui, &mut settings, DiffMode::EditLines, |_| {});
             });
             out.textures_delta.clear();
             let mut positions = std::collections::HashMap::new();
@@ -660,6 +707,70 @@ mod tests {
             let p = pos[label];
             frame(&mut v, vec![Event::PointerMoved(p), button(p, true)]);
             assert_eq!(frame(&mut v, vec![button(p, false)]).0, Some(expected));
+        }
+    }
+
+    #[test]
+    fn history_copies_source_text_by_glyph_in_both_layouts() {
+        use egui::{Event, OutputCommand, PointerButton, text::CharIndex};
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let at = |out: &egui::FullOutput, label: &str, column| {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + vec2(t.galley.rows[0].x_offset(CharIndex(column)), t.galley.size().y * 0.5))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        let copied = |out: egui::FullOutput| out.platform_output.commands.into_iter().find_map(|cmd| match cmd {
+            OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        });
+        for unified in [true, false] {
+            let mut v = view("café\tone\n\noldest\nfinish\n", "café\tone\n\nnewest\nextra\nfinish\n");
+            let ctx = egui::Context::default();
+            let mut settings = DiffSettings { unified, collapse: false, ..Default::default() };
+            let mut frame = |events| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+                    ..Default::default()
+                }, |ui| {
+                    assert_eq!(v.ui(ui, &mut settings, DiffMode::History, |_| {}), None);
+                    assert!(!v.has_selection());
+                });
+                out.textures_delta.clear();
+                out
+            };
+            let layout = frame(vec![]);
+            let a = at(&layout, "café    one", 2);
+            let b = at(&layout, "finish", 3);
+            let (from, to) = if unified { (b, a) } else { (a, b) };
+            frame(vec![Event::PointerMoved(from), button(from, true)]);
+            frame(vec![Event::PointerMoved(to)]);
+            let selected = frame(vec![button(to, false)]);
+            let expected = if unified { "fé\tone\n\noldest\nnewest\nextra\nfin" } else { "fé\tone\n\noldest\nfin" };
+            assert_eq!(copied(frame(vec![Event::Copy])).as_deref(), Some(expected));
+
+            let copy = at(&selected, "Copy", 2);
+            frame(vec![Event::PointerMoved(copy), button(copy, true)]);
+            assert_eq!(copied(frame(vec![button(copy, false)])).as_deref(), Some(expected));
+
+            if !unified {
+                let right = at(&layout, "newest", 1);
+                let left = at(&layout, "oldest", 2);
+                frame(vec![Event::PointerMoved(right), button(right, true)]);
+                frame(vec![Event::PointerMoved(left)]);
+                frame(vec![button(left, false)]);
+                assert_eq!(copied(frame(vec![Event::Copy])).as_deref(), Some("n"));
+            }
+            let escape = Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            };
+            frame(vec![escape]);
+            assert_eq!(copied(frame(vec![Event::Copy])), None);
         }
     }
 
