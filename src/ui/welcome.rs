@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Color32, Layout, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::app::Intent;
+use crate::projects::{Project, folder_name};
 
 /// Paint the same rendered SVG icon used by the native bundle and website.
 pub fn paint_logo(p: &Painter, center: Pos2, size: f32) {
@@ -43,7 +44,7 @@ fn card(ui: &mut Ui, title: &str, text: &str, width: f32) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: Option<&str>, intents: &mut Vec<Intent>) {
+pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[Project], git_missing: Option<&str>, intents: &mut Vec<Intent>) {
     let pal = crate::theme::palette(ui.ctx());
     egui::Panel::left(crate::ui::window_id(ui.ctx(), "saved-repositories"))
         .resizable(true)
@@ -77,8 +78,8 @@ pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: 
                             .wrap(),
                     );
                 }
-                for path in repositories {
-                    repository_row(ui, path, ui.available_width(), true, intents);
+                for project in repositories {
+                    repository_row(ui, project.path(), ui.available_width(), Some(project.title()), intents);
                 }
             });
         });
@@ -132,12 +133,13 @@ pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: 
                 ui.label(RichText::new("Double-click a repository to open it.").size(12.0).color(pal.text_dim));
                 ui.label(RichText::new("Drop a Git folder to add it to the list.").size(12.0).color(pal.text_dim));
                 ui.add_space(28.0);
-                if recent.iter().any(|p| !repositories.contains(p)) {
+                let saved = |path: &str| repositories.iter().any(|p| p.path() == path);
+                if recent.iter().any(|p| !saved(p)) {
                     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.label(RichText::new("Recent").strong().color(pal.text_dim));
                         ui.add_space(6.0);
-                        for path in recent.iter().filter(|p| !repositories.contains(p)) {
-                            repository_row(ui, path, width, false, intents);
+                        for path in recent.iter().filter(|p| !saved(p)) {
+                            repository_row(ui, path, width, None, intents);
                         }
                     });
                 }
@@ -147,7 +149,7 @@ pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[String], git_missing: 
     });
 }
 
-fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents: &mut Vec<Intent>) -> egui::Response {
+fn repository_row(ui: &mut Ui, path: &str, width: f32, saved_title: Option<&str>, intents: &mut Vec<Intent>) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
     let exists = Path::new(path).is_dir();
     let (_, rect) = ui.allocate_space(vec2(width, 40.0));
@@ -158,7 +160,7 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents
     if selected || hovered || response.context_menu_opened() {
         ui.painter().rect_filled(rect, 6.0, if selected { pal.accent_bg } else { pal.hover });
     }
-    let name = Path::new(path).file_name().map_or(path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let name = saved_title.unwrap_or_else(|| folder_name(path));
     let home = std::env::var("HOME").unwrap_or_default();
     let shown = match path.strip_prefix(&home) {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
@@ -169,7 +171,7 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents
     p.text(
         pos2(rect.left() + 12.0, rect.top() + 13.0),
         egui::Align2::LEFT_CENTER,
-        &name,
+        name,
         egui::FontId::proportional(14.0),
         if exists { pal.text } else { pal.text_dim },
     );
@@ -192,9 +194,13 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, bookmarked: bool, intents
         if ui.button("Copy Path").clicked() {
             intents.push(Intent::Copy(path.to_owned()));
         }
+        if saved_title.is_some() && ui.button("Edit Title…").clicked() {
+            intents.push(Intent::EditRepositoryTitle(path.to_owned()));
+            ui.close();
+        }
         ui.separator();
-        if ui.button(if bookmarked { "Remove Repository…" } else { "Add to Repositories" }).clicked() {
-            intents.push(if bookmarked { Intent::RemoveBookmark(path.to_owned()) } else { Intent::Bookmark(path.to_owned()) });
+        if ui.button(if saved_title.is_some() { "Remove Repository…" } else { "Add to Repositories" }).clicked() {
+            intents.push(if saved_title.is_some() { Intent::RemoveBookmark(path.to_owned()) } else { Intent::Bookmark(path.to_owned()) });
             ui.close();
         }
     });
@@ -233,7 +239,7 @@ mod tests {
                             ui.allocate_ui_with_layout(vec2(400.0, 0.0), Layout::top_down(Align::Min), |ui| {
                                 rects.clear();
                                 for path in ["/example/first", "/example/second"] {
-                                    rects.push(repository_row(ui, path, 400.0, project, &mut intents).rect);
+                                    rects.push(repository_row(ui, path, 400.0, project.then(|| folder_name(path)), &mut intents).rect);
                                 }
                                 rects.push(ui.label("After the list").rect);
                             });
@@ -273,7 +279,7 @@ mod tests {
             let mut intents = Vec::new();
             let mut rect = Rect::NOTHING;
             let mut output = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| {
-                rect = repository_row(ui, "/example/project", 400.0, true, &mut intents).rect;
+                rect = repository_row(ui, "/example/project", 400.0, Some("My title"), &mut intents).rect;
             });
             output.textures_delta.clear();
             (rect, intents)

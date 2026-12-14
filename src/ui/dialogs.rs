@@ -26,6 +26,7 @@ pub enum Dialog {
     EditRemote { remote: Remote, url: String, focus: bool, reveal: bool },
     Confirm { title: String, message: String, confirm: String, danger: bool, intent: Box<Intent> },
     Error { title: String, error: GitError },
+    RepositoryTitle { path: String, title: String, focus: bool },
     RemoveRepository { path: String },
 }
 
@@ -82,6 +83,30 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
     let modal = dialog_modal(ctx, "dialog").show(ctx, |ui| {
         ui.set_width(460.0_f32.min(ctx.content_rect().width() - 80.0));
         match dialog {
+            Dialog::RepositoryTitle { path, title, focus } => {
+                dialog_title(ui, "Edit Repository Title");
+                ui.add(egui::Label::new(RichText::new(path.as_str()).monospace()).wrap());
+                ui.add_space(10.0);
+                field_label(ui, "Title");
+                let mut field = egui::TextEdit::singleline(title)
+                    .hint_text(crate::projects::folder_name(path))
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+                if std::mem::take(focus) {
+                    field.response.request_focus();
+                    field.state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all(&field.galley)));
+                    field.state.store(ui.ctx(), field.response.id);
+                }
+                hint(ui, "Leave the title empty to use the folder name.");
+                dialog_footer(ui, |ui| {
+                    if primary_button(ui, "Save", true).clicked() || enter(ui) {
+                        result = DialogResult::Submit(Intent::SetRepositoryTitle { path: path.clone(), title: title.clone() });
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        result = DialogResult::Close;
+                    }
+                });
+            }
             Dialog::RemoveRepository { path } => {
                 dialog_title(ui, "Remove Repository");
                 ui.add(egui::Label::new(RichText::new(path.as_str()).monospace()).wrap());

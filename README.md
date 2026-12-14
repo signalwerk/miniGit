@@ -99,6 +99,9 @@ app. Porting help is welcome; see [Contributing](#contributing).
   windows on startup** in Preferences to start without restoring the session.
 - Use **+ Add Repository…** or drop a Git repository folder onto the overview to save
   it at the top of the list. Repositories are saved in preferences and shared between windows.
+- The **Repositories** sidebar uses the folder name by default. Right-click a saved
+  repository and choose **Edit Title…** to give it a custom title in MiniGit. Clear
+  the field and save to restore the folder name. The folder itself stays unchanged.
 - Click a repository's **×** or choose **Remove Repository…** from its context menu.
   The dialog offers **Remove from List** (keeps all files), **Move to Trash** (moves the
   entire folder, including Git history and uncommitted changes, to the system Trash),

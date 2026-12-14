@@ -156,6 +156,8 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Repositories:** Cmd+N and `--repositories` (`--projects` alias) open the overview.
   The left sidebar owns the saved list. Double-click opens in that window. Drops validate Git folders
   and prepend the root without opening or initializing; repository-window drops open directly.
+  `projects::Project` reads legacy path strings and titled entries. Paths identify
+  repositories. Reopening moves the entry with its title, and clearing restores the folder name.
 - **Repository removal:** `Dialog::RemoveRepository` offers list-only or system Trash
   via `Intent::Confirmed`. Trash runs serially, verifies the exact root, and forgets
   the entry only on success (`After::RemoveRepository`). Use the `trash` crate; never

@@ -17,6 +17,7 @@ use crate::platform::{self, Action};
 use crate::text::TextDoc;
 use crate::theme::{self, ThemeChoice};
 use crate::tools::{self, Tool, ToolFiles};
+use crate::projects::{Change as ProjectChange, Project};
 use crate::ui::diff_view::DiffView;
 use crate::ui::dialogs::{self, Dialog, DialogResult};
 use crate::ui::{self as widgets, DiffSettings};
@@ -36,7 +37,7 @@ pub struct Settings {
     pub theme: ThemeChoice,
     pub bindings: Bindings,
     pub recent: Vec<String>,
-    pub projects: Vec<String>,
+    pub projects: Vec<Project>,
     pub last_repo: Option<String>,
     pub reopen_last: bool,
     /// Empty: find git on PATH.
@@ -89,11 +90,6 @@ impl Settings {
         self.recent.insert(0, p.clone());
         self.recent.truncate(12);
         self.last_repo = Some(p);
-    }
-
-    pub fn bookmark(&mut self, path: String) {
-        self.projects.retain(|p| p != &path);
-        self.projects.insert(0, path);
     }
 
     pub fn default_clone_dir(&self) -> String {
@@ -192,6 +188,8 @@ pub enum Intent {
     PickInit,
     RemoveRecent(String),
     Bookmark(String),
+    EditRepositoryTitle(String),
+    SetRepositoryTitle { path: String, title: String },
     RemoveBookmark(String),
     RemoveRepository { path: String, trash: bool },
     Reveal(Option<String>),
@@ -491,7 +489,7 @@ impl MiniGitApp {
         match repo::discover(&self.git, &path) {
             Ok(root) => {
                 self.settings.add_recent(&root);
-                self.save_project(root.to_string_lossy().into_owned(), false);
+                self.update_projects(ProjectChange::Add(root.to_string_lossy().into_owned()));
                 self.repo = Some(Repo::new(root));
                 self.refresh();
             }
@@ -517,22 +515,19 @@ impl MiniGitApp {
         }
     }
 
-    fn save_project(&mut self, path: String, remove: bool) {
+    fn update_projects(&mut self, change: ProjectChange) {
         if let Some(store) = &self.projects {
-            let result = if remove { store.remove(&path) } else { store.add(path) };
-            match result {
+            match store.update(change) {
                 Ok(saved) => self.settings.projects = saved,
                 Err(e) => self.notify_error(&format!("Could not save repositories: {e}")),
             }
-        } else if remove {
-            self.settings.projects.retain(|p| p != &path);
         } else {
-            self.settings.bookmark(path);
+            change.apply(&mut self.settings.projects);
         }
     }
 
     fn forget_repository(&mut self, path: &str) {
-        self.save_project(path.to_owned(), true);
+        self.update_projects(ProjectChange::Remove(path.to_owned()));
         self.settings.recent.retain(|p| p != path);
         if self.settings.last_repo.as_deref() == Some(path) { self.settings.last_repo = None; }
     }
@@ -540,7 +535,7 @@ impl MiniGitApp {
     fn add_project(&mut self, path: PathBuf) {
         match discover_project(&self.git, &path) {
             Ok(root) => {
-                self.save_project(root.to_string_lossy().into_owned(), false);
+                self.update_projects(ProjectChange::Add(root.to_string_lossy().into_owned()));
             }
             Err(e) => self.show_error("Could not add repository", e),
         }
@@ -1116,7 +1111,13 @@ impl MiniGitApp {
             Intent::AddProject(path) => self.add_project(path),
             Intent::PickInit => self.pick(PickPurpose::Init),
             Intent::RemoveRecent(path) => self.settings.recent.retain(|r| *r != path),
-            Intent::Bookmark(path) => self.save_project(path, false),
+            Intent::Bookmark(path) => self.update_projects(ProjectChange::Add(path)),
+            Intent::EditRepositoryTitle(path) => {
+                if let Some(project) = self.settings.projects.iter().find(|p| p.path() == path) {
+                    self.dialog = Some(Dialog::RepositoryTitle { path, title: project.title().to_owned(), focus: true });
+                }
+            }
+            Intent::SetRepositoryTitle { path, title } => self.update_projects(ProjectChange::SetTitle { path, title }),
             Intent::RemoveBookmark(path) | Intent::RemoveRepository { path, .. } => {
                 self.dialog = Some(Dialog::RemoveRepository { path });
             }
@@ -2300,18 +2301,18 @@ mod tests {
         let ordinary_folder = base.join("ordinary");
         repo::init(&app.git, &git_folder).unwrap();
         std::fs::create_dir_all(&ordinary_folder).unwrap();
-        app.settings.bookmark("/older-project".into());
+        app.apply(Intent::Bookmark("/older-project".into()));
         app.apply(Intent::AddProject(git_folder.clone()));
         assert!(app.repo.is_none());
         let discovered = repo::discover(&app.git, &git_folder).unwrap().to_string_lossy().into_owned();
-        assert_eq!(app.settings.projects, [discovered.clone(), "/older-project".into()]);
+        assert_eq!(app.settings.projects.iter().map(Project::path).collect::<Vec<_>>(), [discovered.as_str(), "/older-project"]);
         app.apply(Intent::AddProject(git_folder));
         assert_eq!(app.settings.projects.len(), 2);
         app.apply(Intent::AddProject(ordinary_folder.clone()));
         assert!(app.repo.is_none());
         assert!(matches!(app.dialog, Some(Dialog::Error { .. })));
         assert!(!ordinary_folder.join(".git").exists());
-        assert_eq!(app.settings.projects[0], discovered);
+        assert_eq!(app.settings.projects[0].path(), discovered);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -2378,6 +2379,46 @@ mod tests {
     }
 
     #[test]
+    fn edit_repository_title_from_overview_context_menu() {
+        use egui::{Event, Modifiers, PointerButton};
+        let mut app = overview();
+        let ctx = app.ctx.clone();
+        let path = "/example/original".to_owned();
+        app.apply(Intent::Bookmark(path.clone()));
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                ..Default::default()
+            }, |ui| {
+                let mut intents = Vec::new();
+                crate::ui::welcome::ui(ui, &[], &app.settings.projects, None, &mut intents);
+                app.dialogs(&ctx, &mut intents);
+                for intent in intents { app.apply(intent); }
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<std::collections::HashMap<_, _>>()
+        };
+        let button = |pos, button, pressed| Event::PointerButton { pos, pressed, button, modifiers: Modifiers::NONE };
+        let row = frame(vec![])["original"];
+        frame(vec![Event::PointerMoved(row), button(row, PointerButton::Secondary, true)]);
+        frame(vec![button(row, PointerButton::Secondary, false)]);
+        let edit = frame(vec![])["Edit Title…"];
+        frame(vec![Event::PointerMoved(edit), button(edit, PointerButton::Primary, true)]);
+        frame(vec![button(edit, PointerButton::Primary, false)]);
+        frame(vec![]);
+        let save = frame(vec![Event::Text("My project".into())])["Save"];
+        frame(vec![Event::PointerMoved(save), button(save, PointerButton::Primary, true)]);
+        frame(vec![button(save, PointerButton::Primary, false)]);
+        assert!(frame(vec![]).contains_key("My project"));
+        assert_eq!(app.settings.projects[0].path(), path);
+        assert!(app.repo.is_none());
+    }
+
+    #[test]
     fn repository_removal_requires_a_choice_and_list_removal_keeps_files() {
         let mut app = overview();
         let base = std::env::temp_dir().join(format!("minigit-remove-list-{}", std::process::id()));
@@ -2385,11 +2426,11 @@ mod tests {
         repo::init(&app.git, &base).unwrap();
         std::fs::write(base.join("notes.txt"), "uncommitted work").unwrap();
         let path = repo::discover(&app.git, &base).unwrap().to_string_lossy().into_owned();
-        app.settings.bookmark(path.clone());
+        app.apply(Intent::Bookmark(path.clone()));
         app.settings.add_recent(Path::new(&path));
         app.apply(Intent::RemoveBookmark(path.clone()));
         assert!(matches!(&app.dialog, Some(Dialog::RemoveRepository { path: shown }) if shown == &path));
-        assert!(app.settings.projects.contains(&path));
+        assert!(app.settings.projects.iter().any(|p| p.path() == path));
         assert!(base.join("notes.txt").exists());
         app.dialog = None; // Cancel leaves the list and disk alone.
         app.apply(Intent::RemoveRepository { path: path.clone(), trash: true });
@@ -2408,10 +2449,10 @@ mod tests {
     fn repository_trash_failure_preserves_the_saved_entry() {
         let mut app = overview();
         let path = "/repository-to-trash".to_owned();
-        app.settings.bookmark(path.clone());
+        app.apply(Intent::Bookmark(path.clone()));
         app.handle_done(Done::Op { label: "Move repository to Trash".into(),
             result: Err(GitError::new("Trash unavailable")), after: After::RemoveRepository(path.clone()) });
-        assert!(app.settings.projects.contains(&path));
+        assert!(app.settings.projects.iter().any(|p| p.path() == path));
         assert!(matches!(&app.dialog, Some(Dialog::Error { .. })));
         app.handle_done(Done::Op { label: "Move repository to Trash".into(),
             result: Ok("Moved to Trash".into()), after: After::RemoveRepository(path) });
@@ -2454,16 +2495,18 @@ mod tests {
         let mut settings = Settings::default();
         settings.files.tree = true;
         settings.files.show_unchanged = true;
-        settings.bookmark("/projects/first".into());
-        settings.bookmark("/projects/second".into());
-        settings.bookmark("/projects/first".into());
+        for path in ["/projects/first", "/projects/second", "/projects/first"] {
+            ProjectChange::Add(path.into()).apply(&mut settings.projects);
+        }
+        ProjectChange::SetTitle { path: "/projects/first".into(), title: "Primary".into() }.apply(&mut settings.projects);
         for n in 0..20 {
             settings.add_recent(std::path::Path::new(&format!("/recent/{n}")));
         }
         let mut storage = MemoryStorage::default();
         eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
         let loaded: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
-        assert_eq!(loaded.projects, ["/projects/first", "/projects/second"]);
+        assert_eq!(loaded.projects, settings.projects);
+        assert_eq!(loaded.projects[0].title(), "Primary");
         assert_eq!(loaded.recent.len(), 12);
         assert_eq!(loaded.files, settings.files);
     }
