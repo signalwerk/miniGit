@@ -16,6 +16,7 @@ pub enum Action {
     CheckUpdates,
     Quit,
     NewWindow,
+    CloseWindow,
     OpenRepo,
     CloneRepo,
     InitRepo,

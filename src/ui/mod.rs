@@ -14,6 +14,7 @@ use egui::{Color32, CornerRadius, Margin, Response, RichText, Stroke, Ui};
 
 use crate::diff::DiffOptions;
 use crate::theme::Palette;
+use crate::update::{Manifest, State as UpdateState, Updater};
 
 pub fn window_id(ctx: &egui::Context, name: &str) -> egui::Id {
     let viewport = ctx.viewport_id();
@@ -80,6 +81,45 @@ pub fn section_title(ui: &mut Ui, text: &str) {
 pub fn hint(ui: &mut Ui, text: &str) {
     let pal = crate::theme::palette(ui.ctx());
     ui.label(RichText::new(text).size(12.0).color(pal.text_dim));
+}
+
+pub enum UpdateAction {
+    Check,
+    Install(Manifest),
+    Restart(std::path::PathBuf),
+    OpenRelease(String),
+}
+
+/// Shared by the repository toolbar and Preferences, including on the overview.
+pub fn update_control(ui: &mut Ui, state: &UpdateState) -> Option<UpdateAction> {
+    let pal = crate::theme::palette(ui.ctx());
+    match state {
+        UpdateState::Available(m) => {
+            let can_install = Updater::can_self_install(m);
+            let tip = if can_install { "Download and install MiniGit" } else { "Open the release page" };
+            let button = egui::Button::new(RichText::new(format!("⬆ Update to {}", m.version)).color(Color32::WHITE))
+                .fill(pal.accent);
+            if ui.add(button).on_hover_text(tip).clicked() {
+                return Some(if can_install {
+                    UpdateAction::Install(m.clone())
+                } else {
+                    UpdateAction::OpenRelease(m.notes_url.clone().unwrap_or_else(|| "https://github.com/signalwerk/miniGit/releases/latest".into()))
+                });
+            }
+        }
+        UpdateState::Installing(m) => {
+            ui.spinner();
+            ui.label(RichText::new(format!("Installing {}…", m.version)).color(pal.text_dim));
+        }
+        UpdateState::Installed(bundle) => {
+            let button = egui::Button::new(RichText::new("⟳ Restart to update").color(Color32::WHITE)).fill(pal.add_fg);
+            if ui.add(button).clicked() {
+                return Some(UpdateAction::Restart(bundle.clone()));
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 /// Persisted diff view preferences.

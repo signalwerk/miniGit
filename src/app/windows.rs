@@ -288,6 +288,7 @@ impl Windows {
         for action in actions {
             match action {
                 Action::NewWindow => self.add(ctx, None),
+                Action::CloseWindow => ctx.send_viewport_cmd_to(self.active().id, ViewportCommand::Close),
                 Action::Quit => return self.quit(ctx),
                 Action::Reopen => {
                     ctx.send_viewport_cmd_to(self.active().id, ViewportCommand::Minimized(false));
@@ -382,7 +383,7 @@ impl eframe::App for Windows {
         for view in &self.views {
             let mut window = view.window.lock().unwrap();
             let app = &mut window.app;
-            let mut repaint = app.worker.pending() > 0 || app.picker.is_some() || app.manual_check;
+            let mut repaint = app.worker.pending() > 0 || app.picker.is_some();
             for done in app.worker.poll() {
                 app.handle_done(done);
                 repaint = true;
@@ -477,11 +478,9 @@ impl eframe::App for Windows {
 mod tests {
     use super::*;
 
-    #[test]
-    fn new_window_routes_actions_and_survives_closing_the_original() {
-        let ctx = Context::default();
+    fn overview(ctx: &Context) -> Windows {
         let app = MiniGitApp::new(
-            &ctx,
+            ctx,
             None,
             true,
             None,
@@ -493,12 +492,39 @@ mod tests {
             None,
             crate::update::Updater::new(),
         );
-        let mut windows = Windows {
-            views: vec![View::new(&ctx, ViewportId::ROOT, app, Geometry::default())],
+        Windows {
+            views: vec![View::new(ctx, ViewportId::ROOT, app, Geometry::default())],
             active: ViewportId::ROOT,
             session_poll: Instant::now(),
             quitting: false,
-        };
+        }
+    }
+
+    #[test]
+    fn close_window_targets_only_the_focused_overview_or_repository() {
+        let ctx = Context::default();
+        let mut windows = overview(&ctx);
+        windows.actions(&ctx, vec![Action::NewWindow]);
+        let child = windows.active;
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| windows.actions(ctx, vec![Action::CloseWindow]));
+        assert_eq!(output.viewport_commands[&child], [ViewportCommand::Close]);
+        assert!(!output.viewport_commands.contains_key(&ViewportId::ROOT));
+
+        windows.focus(ViewportId::ROOT);
+        windows.active().window.lock().unwrap().app.repo = Some(super::super::Repo::new("/work/notes".into()));
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| windows.actions(ctx, vec![Action::CloseWindow]));
+        assert_eq!(output.viewport_commands[&ViewportId::ROOT], [ViewportCommand::Close]);
+        assert!(!output.viewport_commands.contains_key(&child));
+        assert!(windows.active().window.lock().unwrap().app.repo.is_some());
+        assert!(!windows.quitting);
+        windows.actions(&ctx, vec![Action::CloseRepo]);
+        assert!(windows.active().window.lock().unwrap().app.repo.is_none());
+    }
+
+    #[test]
+    fn new_window_routes_actions_and_survives_closing_the_original() {
+        let ctx = Context::default();
+        let mut windows = overview(&ctx);
         windows.actions(&ctx, vec![Action::NewWindow, Action::ToggleLog]);
         assert_eq!(windows.views.len(), 2);
         let child = windows.active;

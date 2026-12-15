@@ -20,7 +20,7 @@ use crate::tools::{self, Tool, ToolFiles};
 use crate::projects::{Change as ProjectChange, Project};
 use crate::ui::diff_view::DiffView;
 use crate::ui::dialogs::{self, Dialog, DialogResult};
-use crate::ui::{self as widgets, DiffSettings};
+use crate::ui::{self as widgets, DiffSettings, UpdateAction};
 use crate::shortcuts::{self, Bindings, Command};
 use crate::update::{State as UpdateState, Updater};
 use crate::worker::{After, DiffData, Done, Worker};
@@ -1424,11 +1424,10 @@ impl MiniGitApp {
                 None
             }
             Action::CheckUpdates => {
-                self.manual_check = true;
-                self.updater.check(ctx);
+                self.update_action(ctx, UpdateAction::Check);
                 None
             }
-            Action::Quit | Action::NewWindow | Action::Reopen => {
+            Action::Quit | Action::NewWindow | Action::CloseWindow | Action::Reopen => {
                 platform::push_action(action);
                 None
             }
@@ -1638,6 +1637,7 @@ impl MiniGitApp {
                     ("Clone Repository…", Action::CloneRepo),
                     ("New Repository…", Action::InitRepo),
                     ("Close Repository", Action::CloseRepo),
+                    ("Close Window", Action::CloseWindow),
                 ] {
                     if ui.button(label).clicked() { action = Some(a); }
                 }
@@ -1651,45 +1651,42 @@ impl MiniGitApp {
         }
     }
 
+    fn update_action(&mut self, ctx: &egui::Context, action: UpdateAction) {
+        match action {
+            UpdateAction::Check => {
+                self.manual_check = true;
+                self.updater.check(ctx);
+            }
+            UpdateAction::Install(manifest) => {
+                self.manual_check = true;
+                self.updater.install(ctx, manifest);
+            }
+            UpdateAction::Restart(bundle) => self.restart = Some(bundle),
+            UpdateAction::OpenRelease(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+        }
+    }
+
     fn update_pill(&mut self, ui: &mut Ui) {
-        let pal = theme::palette(ui.ctx());
+        let state = self.updater.state();
+        if self.manual_check && matches!(state, UpdateState::Checking) {
+            ui.spinner();
+        } else if let Some(action) = widgets::update_control(ui, &state) {
+            self.update_action(ui.ctx(), action);
+        }
+    }
+
+    // Manual checks and installs can also start on the overview, which has no toolbar.
+    fn update_feedback(&mut self) {
+        if !self.manual_check {
+            return;
+        }
         match self.updater.state() {
-            UpdateState::Available(m) => {
-                let b = egui::Button::new(RichText::new(format!("⬆ Update to {}", m.version)).color(egui::Color32::WHITE))
-                    .fill(pal.accent);
-                let can_install = Updater::can_self_install(&m);
-                let tip = if can_install { "Download, install and restart MiniGit" } else { "Open the release page" };
-                if ui.add(b).on_hover_text(tip).clicked() {
-                    if can_install {
-                        self.updater.install(ui.ctx(), m);
-                    } else if let Some(url) = m.notes_url {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
-                }
-            }
-            UpdateState::Installing(m) => {
-                ui.spinner();
-                ui.label(RichText::new(format!("Installing {}…", m.version)).color(pal.text_dim));
-            }
-            UpdateState::Installed(bundle) => {
-                let b = egui::Button::new(RichText::new("⟳ Restart to update").color(egui::Color32::WHITE)).fill(pal.add_fg);
-                if ui.add(b).clicked() {
-                    self.restart = Some(bundle);
-                }
-            }
-            UpdateState::UpToDate if self.manual_check => {
-                self.manual_check = false;
-                self.notify(format!("MiniGit {} is up to date.", crate::update::CURRENT));
-            }
-            UpdateState::Failed(e) if self.manual_check => {
-                self.manual_check = false;
-                self.notify_error(&e);
-            }
-            UpdateState::Checking if self.manual_check => {
-                ui.spinner();
-            }
+            UpdateState::Checking | UpdateState::Installing(_) => return,
+            UpdateState::UpToDate => self.notify(format!("MiniGit {} is up to date.", crate::update::CURRENT)),
+            UpdateState::Failed(e) => self.notify_error(&e),
             _ => {}
         }
+        self.manual_check = false;
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -1857,9 +1854,8 @@ impl MiniGitApp {
                     Err(e) => self.show_error("Could not save identity", e),
                 }
             }
-            if out.check_updates {
-                self.manual_check = true;
-                self.updater.check(ctx);
+            if let Some(action) = out.update {
+                self.update_action(ctx, action);
             }
             if out.close {
                 self.prefs = None;
@@ -2005,6 +2001,7 @@ impl MiniGitApp {
         for action in self.shortcuts(&ctx) {
             self.action(action, &ctx);
         }
+        self.update_feedback();
         if self.settings.auto_update {
             self.updater.check_automatically(&ctx);
         }

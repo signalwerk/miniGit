@@ -56,10 +56,11 @@ Git lives elsewhere, set its path in **Preferences → Git → Git executable**.
 2. Unzip it and move the app to `/Applications/MiniGit.app`.
 3. The app is not notarized, so open it the first time with right-click → **Open**.
 
-On startup MiniGit checks for new releases. When one is available, an
-**Update** button appears in the toolbar: it downloads the release, checks its
-SHA-256, replaces the app and restarts it. Automatic checks can be turned off
-in **Preferences**.
+MiniGit checks for new releases on startup and every 24 hours. When a release
+is available, choose **Update** in the toolbar or **Preferences → Updates**.
+MiniGit downloads the release, verifies its SHA-256 checksum and replaces the app.
+Choose **Restart to update** in either place to finish. The Updates tab also
+lets you check manually or turn off automatic checks.
 
 ### Linux
 
@@ -90,7 +91,8 @@ app. Porting help is welcome; see [Contributing](#contributing).
   on the start screen. On launch, MiniGit restores the windows from your last session.
 - **New Window** (`Mod+N`) opens the **Repositories** overview in a new window
   of the same MiniGit instance. Double-click a saved repository in the left sidebar
-  to open it in that window.
+  to open it in that window. **Close Window** (`Mod+W`) closes the focused window
+  from either the overview or an open repository.
 - **Tree view** and **Show unchanged** belong to each window. Changing either also
   sets that option’s default for new windows, including after restarting MiniGit.
 - **Quit** saves all open windows, their sizes/layouts, selected views and unfinished
@@ -234,8 +236,8 @@ Open **Preferences → Shortcuts** or choose **Keyboard Shortcuts** from the men
 Search for an action, click its current binding and press the new keys. Esc cancels
 recording. If a key combination is already taken, clear it with **×** on the other
 action first. **Reset** restores one default and **Reset All** restores them all.
-Shortcuts apply across windows. **Stage selected lines** and **Discard selected
-lines** are available to assign and start without shortcuts.
+Shortcuts apply across windows. **Close repository**, **Stage selected lines**
+and **Discard selected lines** are available to assign and start without shortcuts.
 
 The table shows the defaults. `Mod` means Command (`⌘`) on macOS and Ctrl on other platforms.
 
@@ -243,7 +245,7 @@ The table shows the defaults. `Mod` means Command (`⌘`) on macOS and Ctrl on o
 | --- | --- |
 | New repository overview window | `Mod+N` |
 | Open / clone / new repository | `Mod+O` / `Mod+Shift+O` / `Mod+Shift+N` |
-| Close repository | `Mod+W` |
+| Close focused window | `Mod+W` |
 | Changes / history | `Mod+1` / `Mod+2` |
 | Fetch / pull / push | `Mod+Shift+F` / `Mod+Shift+L` / `Mod+Shift+P` |
 | New branch / merge / new tag | `Mod+Shift+B` / `Mod+Shift+M` / `Mod+Shift+T` |

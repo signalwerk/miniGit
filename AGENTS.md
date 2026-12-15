@@ -37,7 +37,8 @@ User docs are in `README.md`; the landing page is in `site/`.
   File menu (Linux: app menu). The toolbar starts with Fetch. Switch branches in the
   sidebar. The labeled reveal button after Tag uses 🗀 from the same font as ⚑.
 - **Shortcuts:** define commands and defaults in `src/shortcuts.rs`. Settings store
-  only overrides and explicit unbindings. Preferences → Shortcuts records before
+  only overrides and explicit unbindings. A saved custom binding takes priority
+  over a new default for the same keys. Preferences → Shortcuts records before
   dispatch. Keep AppKit equivalents suspended while recording and synchronize them
   from the focused window. File navigation uses the action's original modifiers.
 - **Typography:** preserve the fonts’ natural letter spacing throughout the native
@@ -153,6 +154,8 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   use deferred native viewports. Route menus to the focused window. Closing the
   root with peers hides it and cancels eframe's exit until the last peer closes.
   Window titles show Repositories or the repo name and optional branch, without an app-name suffix.
+  Cmd+W sends a native close request to the focused viewport. Close Repository
+  is a separate command that returns to the overview in the same window.
   Scope panel IDs with `ui::window_id` and list resizable panels in `PANELS`.
 - **Repositories:** Cmd+N and `--repositories` (`--projects` alias) open the overview.
   The left sidebar owns the saved list. Double-click opens in that window. Drops validate Git folders
@@ -182,6 +185,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 
 
 ## Release & update pipeline
+
+The toolbar and Preferences → Updates share `ui::update_control`. The updater
+is shared across windows, so each state change repaints all viewports.
 
 CI and release actions target Node.js 24. Check composite actions too when
 upgrading, since `upload-pages-artifact` pins its own `upload-artifact`.

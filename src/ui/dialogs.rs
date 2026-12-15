@@ -391,7 +391,7 @@ fn short_rev(rev: &str) -> String {
 pub struct PrefsOut {
     pub close: bool,
     pub save_identity: bool,
-    pub check_updates: bool,
+    pub update: Option<super::UpdateAction>,
 }
 
 fn tool_picker(ui: &mut Ui, id: &str, tool: &mut Tool, cmd: &mut String, merge: bool, git: &Git) {
@@ -567,7 +567,7 @@ fn appearance(ui: &mut Ui, theme: &mut ThemeChoice) {
 
 pub fn preferences(ctx: &egui::Context, settings: &mut Settings, prefs: &mut PrefsState, update: &UpdateState, git: &Git) -> PrefsOut {
     let pal = crate::theme::palette(ctx);
-    let mut out = PrefsOut { close: false, save_identity: false, check_updates: false };
+    let mut out = PrefsOut { close: false, save_identity: false, update: None };
     let modal = dialog_modal(ctx, "preferences").show(ctx, |ui| {
         ui.set_width(566.0_f32.min(ctx.content_rect().width() - 80.0));
         dialog_title(ui, "Preferences");
@@ -648,7 +648,7 @@ pub fn preferences(ctx: &egui::Context, settings: &mut Settings, prefs: &mut Pre
                         ui.horizontal(|ui| {
                             let busy = matches!(update, UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Installed(_));
                             if ui.add_enabled(!busy, egui::Button::new("Check for Updates")).clicked() {
-                                out.check_updates = true;
+                                out.update = Some(super::UpdateAction::Check);
                             }
                             match update {
                                 UpdateState::Checking => {
@@ -657,17 +657,13 @@ pub fn preferences(ctx: &egui::Context, settings: &mut Settings, prefs: &mut Pre
                                 UpdateState::UpToDate => {
                                     ui.label(RichText::new("MiniGit is up to date.").size(12.5).color(pal.add_fg));
                                 }
-                                UpdateState::Available(m) => {
-                                    ui.label(RichText::new(format!("MiniGit {} is available.", m.version)).size(12.5).color(pal.add_fg));
+                                UpdateState::Available(_) | UpdateState::Installing(_) | UpdateState::Installed(_) => {
+                                    if let Some(action) = super::update_control(ui, update) {
+                                        out.update = Some(action);
+                                    }
                                 }
                                 UpdateState::Failed(e) => {
-                                    ui.label(RichText::new("Could not check for updates.").size(12.5).color(pal.del_fg)).on_hover_text(e);
-                                }
-                                UpdateState::Installing(_) => {
-                                    ui.label("Installing update…");
-                                }
-                                UpdateState::Installed(_) => {
-                                    ui.label("Restart to finish the update.");
+                                    ui.label(RichText::new("Update failed.").size(12.5).color(pal.del_fg)).on_hover_text(e);
                                 }
                                 UpdateState::Idle => {}
                             }
@@ -718,6 +714,55 @@ pub fn about(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::ref_name_problem;
+
+    #[test]
+    fn updates_tab_offers_the_available_release_and_restart() {
+        use super::{Git, PrefsState, Settings, Tab, UpdateState, preferences};
+        use crate::ui::UpdateAction;
+        use egui::{Event, Modifiers, PointerButton};
+
+        let ctx = egui::Context::default();
+        let git = Git::new("", None, None);
+        let mut settings = Settings::default();
+        let mut prefs = PrefsState {
+            tab: Tab::Updates, editor: Default::default(), name: String::new(), email: String::new(),
+            identity_saved: Default::default(), git_version: Ok(String::new()),
+        };
+        let mut frame = |state: &UpdateState, events| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            }, |_| {
+                action = preferences(&ctx, &mut settings, &mut prefs, state, &git).update;
+            });
+            out.textures_delta.clear();
+            let labels = out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<std::collections::HashMap<_, _>>();
+            (labels, action)
+        };
+        let release = crate::update::Manifest {
+            version: "9.1.0".into(), notes_url: Some("https://example.org/release".into()), macos: None,
+        };
+        let available = UpdateState::Available(release.clone());
+        let installed = UpdateState::Installed("MiniGit.app".into());
+        let update = "⬆ Update to 9.1.0";
+        frame(&UpdateState::Idle, vec![]);
+        assert!(!frame(&UpdateState::UpToDate, vec![]).0.contains_key(update));
+        let mut click = |state: &UpdateState, label: &str| {
+            let pos = frame(state, vec![]).0[label];
+            let button = |pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+            frame(state, vec![Event::PointerMoved(pos), button(true)]);
+            frame(state, vec![button(false)]).1
+        };
+        assert!(matches!(click(&available, "Check for Updates"), Some(UpdateAction::Check)));
+        assert!(matches!(click(&available, update), Some(UpdateAction::OpenRelease(url)) if url == "https://example.org/release"));
+        assert!(matches!(click(&installed, "⟳ Restart to update"), Some(UpdateAction::Restart(path)) if path == std::path::Path::new("MiniGit.app")));
+        let busy = frame(&UpdateState::Installing(release), vec![]).0;
+        assert!(busy.contains_key("Installing 9.1.0…") && !busy.contains_key(update));
+    }
 
     #[test]
     fn validates_ref_names_like_git() {

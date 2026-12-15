@@ -64,7 +64,11 @@ impl Updater {
 
     fn set(state: &Arc<Mutex<State>>, ctx: &egui::Context, s: State) {
         *state.lock().unwrap() = s;
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        // Each viewport can show the shared update status in its own Preferences or toolbar.
+        let windows = ctx.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        for id in windows {
+            ctx.request_repaint_of(id);
+        }
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {

@@ -46,27 +46,29 @@ pub fn definitions() -> &'static [Definition] {
         let shift = Mods::SHIFT;
         let cs = cmd | shift;
         let plain = Mods::NONE;
-        let mut add = |group, command, label: &str, modifiers, key| {
-            defs.push(Definition { group, command, label: label.into(), default: Some(Shortcut::new(modifiers, key)) });
+        let bound = |mods, key| Some(Shortcut::new(mods, key));
+        let mut add = |group, command, label: &str, default| {
+            defs.push(Definition { group, command, label: label.into(), default });
         };
         for (action, name, mods, key) in [
             (Action::NewWindow, "New window", cmd, Key::N),
             (Action::OpenRepo, "Open repository", cmd, Key::O),
             (Action::CloneRepo, "Clone repository", cs, Key::O),
             (Action::InitRepo, "New repository", cs, Key::N),
-            (Action::CloseRepo, "Close repository", cmd, Key::W),
+            (Action::CloseWindow, "Close window", cmd, Key::W),
             (Action::Preferences, "Preferences", cmd, Key::Comma),
             (Action::Quit, "Quit MiniGit", cmd, Key::Q),
         ] {
-            add("Application", Menu(action), name, mods, key);
+            add("Application", Menu(action), name, bound(mods, key));
         }
         if cfg!(target_os = "macos") {
-            add("Application", Menu(Action::Hide), "Hide MiniGit", cmd, Key::H);
-            add("Application", Menu(Action::HideOthers), "Hide others", cmd | Mods::ALT, Key::H);
-            add("Application", Menu(Action::Minimize), "Minimize window", cmd, Key::M);
+            add("Application", Menu(Action::Hide), "Hide MiniGit", bound(cmd, Key::H));
+            add("Application", Menu(Action::HideOthers), "Hide others", bound(cmd | Mods::ALT, Key::H));
+            add("Application", Menu(Action::Minimize), "Minimize window", bound(cmd, Key::M));
         }
-        add("Repositories", OpenSelected, "Open selected repository", plain, Key::Enter);
-        add("Repositories", Commit, "Commit", cmd, Key::Enter);
+        add("Repositories", OpenSelected, "Open selected repository", bound(plain, Key::Enter));
+        add("Repositories", Menu(Action::CloseRepo), "Close repository", None);
+        add("Repositories", Commit, "Commit", bound(cmd, Key::Enter));
         for (action, name, key) in [
             (Action::Fetch, "Fetch", Key::F),
             (Action::Pull, "Pull", Key::L),
@@ -76,7 +78,7 @@ pub fn definitions() -> &'static [Definition] {
             (Action::NewTag, "New tag", Key::T),
             (Action::Reveal, if cfg!(target_os = "macos") { "Show in Finder" } else { "Open folder" }, Key::R),
         ] {
-            add("Repositories", Menu(action), name, cs, key);
+            add("Repositories", Menu(action), name, bound(cs, key));
         }
         for (action, name, key) in [
             (Action::ShowChanges, "Changes", Key::Num1),
@@ -84,15 +86,15 @@ pub fn definitions() -> &'static [Definition] {
             (Action::ToggleLog, "Show or hide log", Key::L),
             (Action::Refresh, "Refresh", Key::R),
         ] {
-            add("View", Menu(action), name, cmd, key);
+            add("View", Menu(action), name, bound(cmd, key));
         }
-        add("Selection", Clear, "Clear file, line or text selection", plain, Key::Escape);
+        add("Selection", Clear, "Clear file, line or text selection", bound(plain, Key::Escape));
         for (name, mods, key) in [
             ("Stage or unstage selection", plain, Key::Space),
             ("Toggle focused row", cmd, Key::Space),
             ("Select all visible rows", cmd, Key::A),
         ] {
-            add("Selection", Row(key, mods), name, mods, key);
+            add("Selection", Row(key, mods), name, bound(mods, key));
         }
         for (group, mode) in [("File navigation", plain), ("Move focus only", cmd), ("Select range", shift), ("Add to selection", cs)]
         {
@@ -105,11 +107,11 @@ pub fn definitions() -> &'static [Definition] {
                 ("Expand or go to first child", Key::ArrowRight, false),
             ] {
                 let mods = if option { mode | Mods::ALT } else { mode };
-                add(group, Row(key, mods), name, mods, key);
+                add(group, Row(key, mods), name, bound(mods, key));
             }
             if mode == plain {
                 for (key, name) in [(Key::ArrowLeft, "Collapse recursively"), (Key::ArrowRight, "Expand recursively")] {
-                    add(group, Row(key, Mods::ALT), name, Mods::ALT, key);
+                    add(group, Row(key, Mods::ALT), name, bound(Mods::ALT, key));
                 }
             }
         }
@@ -125,10 +127,10 @@ pub fn definitions() -> &'static [Definition] {
             (LargerAlt, "Increase font size (alternate)", Key::Equals),
             (Smaller, "Decrease font size", Key::Minus),
         ] {
-            add("Diff", command, name, plain, key);
+            add("Diff", command, name, bound(plain, key));
         }
         for (command, name) in [(StageLines, "Stage selected lines"), (DiscardLines, "Discard selected lines")] {
-            defs.push(Definition { group: "Diff", command, label: name.into(), default: None });
+            add("Diff", command, name, None);
         }
         for (action, name) in [
             (Action::Shortcuts, "Keyboard shortcuts"),
@@ -136,7 +138,7 @@ pub fn definitions() -> &'static [Definition] {
             (Action::CheckUpdates, "Check for updates"),
             (Action::Website, "MiniGit website"),
         ] {
-            defs.push(Definition { group: "Help", command: Menu(action), label: name.into(), default: None });
+            add("Help", Menu(action), name, None);
         }
         defs
     })
@@ -187,7 +189,12 @@ pub struct Bindings(HashMap<Command, Option<Shortcut>>);
 
 impl Bindings {
     pub fn get(&self, command: Command) -> Option<Shortcut> {
-        self.0.get(&command).copied().unwrap_or_else(|| definitions().iter().find(|d| d.command == command).and_then(|d| d.default))
+        if let Some(binding) = self.0.get(&command) {
+            return *binding;
+        }
+        // An older profile may already use a new default (e.g. Cmd+W) for another action.
+        let default = definitions().iter().find(|d| d.command == command)?.default?;
+        (!self.0.values().any(|s| *s == Some(default))).then_some(default)
     }
 
     pub fn changed(&self, command: Command) -> bool {
@@ -210,7 +217,9 @@ impl Bindings {
 
     pub fn resolve(&self, key: Key, mods: Mods) -> Option<Command> {
         let shortcut = chord(key, mods);
-        definitions().iter().find(|d| self.0.get(&d.command).copied().unwrap_or(d.default) == Some(shortcut)).map(|d| d.command)
+        self.0.iter().find_map(|(&cmd, &s)| (s == Some(shortcut)).then_some(cmd)).or_else(|| {
+            definitions().iter().find(|d| d.default == Some(shortcut) && !self.changed(d.command)).map(|d| d.command)
+        })
     }
 
     // Windows share egui's context. Publish the focused profile per viewport for
@@ -275,6 +284,8 @@ mod tests {
         } else {
             mods.ctrl = true;
         }
+        assert_eq!(bindings.resolve(Key::W, mods), Some(Command::Menu(Action::CloseWindow)));
+        assert_eq!(bindings.get(Command::Menu(Action::CloseRepo)), None);
         assert_eq!(bindings.resolve(Key::L, mods), Some(Command::Menu(Action::ToggleLog)));
         assert_eq!(bindings.resolve(Key::L, mods | Mods::SHIFT), Some(Command::Menu(Action::Pull)));
         assert_eq!(bindings.resolve(Key::L, mods | Mods::ALT), None);
@@ -282,6 +293,19 @@ mod tests {
             bindings.resolve(Key::ArrowDown, mods | Mods::SHIFT | Mods::ALT),
             Some(Command::Row(Key::ArrowDown, Mods::COMMAND | Mods::SHIFT | Mods::ALT))
         );
+    }
+
+    #[test]
+    fn existing_custom_binding_takes_priority_over_new_close_window_default() {
+        let close = Command::Menu(Action::CloseWindow);
+        let custom = Command::Menu(Action::Refresh);
+        let key = chord(Key::W, Mods::COMMAND);
+        let mut bindings = Bindings(HashMap::from([(custom, Some(key)), (Command::Menu(Action::CloseRepo), None)]));
+        assert_eq!(bindings.get(close), None);
+        assert_eq!(bindings.resolve(Key::W, Mods::COMMAND), Some(custom));
+        bindings.assign(custom, None).unwrap();
+        assert_eq!(bindings.get(close), Some(key));
+        assert_eq!(bindings.resolve(Key::W, Mods::COMMAND), Some(close));
     }
 
     #[test]

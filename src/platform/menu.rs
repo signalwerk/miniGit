@@ -127,6 +127,7 @@ const ACTIONS: &[Action] = &[
     Action::CheckUpdates,
     Action::Quit,
     Action::NewWindow,
+    Action::CloseWindow,
     Action::OpenRepo,
     Action::CloneRepo,
     Action::InitRepo,
@@ -235,6 +236,7 @@ pub fn install() {
                     Some(("New Repository…", Action::InitRepo)),
                     None,
                     Some(("Close Repository", Action::CloseRepo)),
+                    Some(("Close Window", Action::CloseWindow)),
                 ],
             ),
             (
