@@ -192,7 +192,7 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
                             }
                         }
                         for t in &s.tags {
-                            ui.selectable_value(start, t.name.clone(), format!("⚑ {}", t.name));
+                            ui.selectable_value(start, t.name.clone(), format!("🏷 {}", t.name));
                         }
                     }
                 });

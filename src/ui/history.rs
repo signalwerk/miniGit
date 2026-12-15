@@ -292,7 +292,7 @@ fn ref_style(r: &str, remotes: &[String], pal: &Palette) -> (String, Color32, Co
     } else if r == "HEAD" {
         ("HEAD".into(), Color32::WHITE, pal.conflict)
     } else if let Some(tag) = r.strip_prefix("tag: ") {
-        (format!("⚑ {tag}"), pal.conflict, pal.conflict_bg)
+        (format!("🏷 {tag}"), pal.conflict, pal.conflict_bg)
     } else if remotes.iter().any(|prefix| r.starts_with(prefix.as_str())) {
         (r.to_owned(), pal.text_dim, pal.toolbar)
     } else {

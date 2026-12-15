@@ -300,7 +300,7 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
                 let reference = format!("refs/tags/{}", t.name);
                 let selected = view == View::History && history_ref == Some(reference.as_str());
                 let r = row(ui, &reference, selected, |ui| {
-                    ui.label(RichText::new("⚑").size(11.0).color(pal.text_dim));
+                    ui.label(RichText::new("🏷").size(11.0).color(pal.text_dim));
                     ui.add(egui::Label::new(RichText::new(label).color(pal.text)).truncate().selectable(false));
                 })
                 .on_hover_text(format!(

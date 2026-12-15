@@ -1599,7 +1599,7 @@ impl MiniGitApp {
             intents.push(Intent::Merge(None));
         }
         if ui
-            .add_enabled(!snap.head.unborn(), egui::Button::new("⚑ Tag"))
+            .add_enabled(!snap.head.unborn(), egui::Button::new("🏷 Tag"))
             .on_hover_text(tip(Action::NewTag, "Tag the current commit"))
             .clicked()
         {

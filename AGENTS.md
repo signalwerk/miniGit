@@ -35,7 +35,7 @@ User docs are in `README.md`; the landing page is in `site/`.
   `/bin/sh` tool commands). CI keeps Linux at zero clippy warnings.
 - **Menus:** no top-left repository menu. File actions live in the native macOS
   File menu (Linux: app menu). The toolbar starts with Fetch. Switch branches in the
-  sidebar. The labeled reveal button after Tag uses 🗀 from the same font as ⚑.
+  sidebar. Tags use 🏷 and the labeled reveal button uses 🗀 from the bundled emoji-icon font.
 - **Shortcuts:** define commands and defaults in `src/shortcuts.rs`. Settings store
   only overrides and explicit unbindings. A saved custom binding takes priority
   over a new default for the same keys. Preferences → Shortcuts records before
