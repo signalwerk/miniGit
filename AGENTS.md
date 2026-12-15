@@ -152,6 +152,7 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Windows:** `src/app/windows.rs` owns one eframe event loop. Cmd+N and session restore
   use deferred native viewports. Route menus to the focused window. Closing the
   root with peers hides it and cancels eframe's exit until the last peer closes.
+  Window titles show Repositories or the repo name and optional branch, without an app-name suffix.
   Scope panel IDs with `ui::window_id` and list resizable panels in `PANELS`.
 - **Repositories:** Cmd+N and `--repositories` (`--projects` alias) open the overview.
   The left sidebar owns the saved list. Double-click opens in that window. Drops validate Git folders

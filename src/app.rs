@@ -1935,11 +1935,11 @@ impl MiniGitApp {
 
     fn window_title(&self) -> String {
         match &self.repo {
-            Some(r) => match r.snap.as_ref().and_then(|s| s.head.branch.clone()) {
-                Some(b) => format!("{} — {b} — MiniGit", r.name),
-                None => format!("{} — MiniGit", r.name),
+            Some(r) => match r.snap.as_ref().and_then(|s| s.head.branch.as_deref()) {
+                Some(b) => format!("{} — {b}", r.name),
+                None => r.name.clone(),
             },
-            None => "Repositories — MiniGit".into(),
+            None => "Repositories".into(),
         }
     }
 }
@@ -2120,6 +2120,21 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "commit jobs did not finish: {:?}", app.status);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn window_titles_show_only_the_overview_or_repository_and_branch() {
+        let mut app = overview();
+        assert_eq!(app.window_title(), "Repositories");
+        app.repo = Some(Repo::new(PathBuf::from("/work/notes")));
+        assert_eq!(app.window_title(), "notes");
+
+        app.repo.as_mut().unwrap().snap = Some(Arc::new(Snapshot {
+            head: crate::git::parse::Head { branch: Some("feature/search".into()), ..Default::default() },
+            files: vec![], unchanged: vec![], branches: vec![], tags: vec![], remotes: vec![], log: vec![],
+            state: RepoState::Normal, history_scope: HistoryScope::Head, merge_msg: None,
+        }));
+        assert_eq!(app.window_title(), "notes — feature/search");
     }
 
     #[test]
