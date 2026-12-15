@@ -44,6 +44,36 @@ fn card(ui: &mut Ui, title: &str, text: &str, width: f32) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn repository_search(ui: &mut Ui) -> (String, bool) {
+    let id = super::window_id(ui.ctx(), "repository-search");
+    let mut search = ui.data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut search)
+            .id(id)
+            .hint_text("Search repositories")
+            .margin(egui::Margin::symmetric(25, 5))
+            .desired_width(f32::INFINITY),
+    );
+    let center = field.rect.left_center() + vec2(11.0, -1.5);
+    let stroke = Stroke::new(1.5, crate::theme::palette(ui.ctx()).text_dim);
+    ui.painter().circle_stroke(center, 4.5, stroke);
+    ui.painter().line_segment([center + vec2(3.2, 3.2), center + vec2(7.0, 7.0)], stroke);
+    let mut changed = field.changed();
+    if !search.is_empty() {
+        let rect = Rect::from_center_size(field.rect.right_center() - vec2(13.0, 0.0), vec2(20.0, 20.0));
+        if ui.place(rect, egui::Button::new("×").frame_when_inactive(false)).on_hover_text("Clear search").clicked() {
+            search.clear();
+            field.request_focus();
+            changed = true;
+        }
+    }
+    let query = search.trim().to_lowercase();
+    if changed {
+        ui.data_mut(|data| data.insert_temp(id, search));
+    }
+    (query, changed)
+}
+
 pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[Project], git_missing: Option<&str>, intents: &mut Vec<Intent>) {
     let pal = crate::theme::palette(ui.ctx());
     egui::Panel::left(crate::ui::window_id(ui.ctx(), "saved-repositories"))
@@ -66,19 +96,32 @@ pub fn ui(ui: &mut Ui, recent: &[String], repositories: &[Project], git_missing:
                 });
             ui.add(egui::Label::new(RichText::new("Repositories").size(16.0).strong()).selectable(false));
             ui.add_space(8.0);
+            let (query, changed) = repository_search(ui);
+            ui.add_space(6.0);
             if ui.button("+ Add Repository…").clicked() {
                 intents.push(Intent::PickProject);
             }
             ui.add_space(8.0);
             ui.separator();
-            egui::ScrollArea::vertical().id_salt("saved-repositories-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let mut list = egui::ScrollArea::vertical().id_salt("saved-repositories-scroll").auto_shrink([false, false]);
+            if changed {
+                list = list.vertical_scroll_offset(0.0);
+            }
+            list.show(ui, |ui| {
                 if repositories.is_empty() {
                     ui.add(
                         egui::Label::new(RichText::new("Add a repository or drop a Git folder into this window.").color(pal.text_dim))
                             .wrap(),
                     );
+                    return;
                 }
-                for project in repositories {
+                let mut matches = repositories.iter().filter(|p| {
+                    query.is_empty() || p.title().to_lowercase().contains(&query) || p.path().to_lowercase().contains(&query)
+                }).peekable();
+                if matches.peek().is_none() {
+                    ui.label(RichText::new("No matching repositories").color(pal.text_dim));
+                }
+                for project in matches {
                     repository_row(ui, project.path(), ui.available_width(), Some(project.title()), intents);
                 }
             });
@@ -224,6 +267,51 @@ fn repository_row(ui: &mut Ui, path: &str, width: f32, saved_title: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_search_matches_custom_titles_and_paths_and_clears() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let projects = [
+            Project::Titled { path: "/work/first".into(), title: "Zürich".into() },
+            Project::Folder("/home/second".into()),
+        ];
+        let recent = vec!["/home/second".into(), "/other/third".into()];
+        let frame = |events: Vec<Event>| {
+            let mut intents = Vec::new();
+            // Separate typing from the following double-click in egui's click counter.
+            let dt = if matches!(events.first(), Some(Event::Text(_))) { 1.0 } else { 0.04 };
+            let mut out = ctx.run_ui(egui::RawInput {
+                events, time: Some(ctx.input(|i| i.time) + dt),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))), ..Default::default()
+            }, |root| ui(root, &recent, &projects, None, &mut intents));
+            out.textures_delta.clear();
+            let labels = out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<std::collections::HashMap<_, _>>();
+            (labels, intents)
+        };
+        let click = |pos| {
+            let button = |pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)])
+        };
+        frame(vec![]);
+        let field = ctx.read_response(crate::ui::window_id(&ctx, "repository-search")).unwrap().rect;
+        click(field.center());
+        let (filtered, _) = frame(vec![Event::Text("ZÜR".into())]);
+        assert!(filtered.contains_key("Zürich") && filtered.contains_key("third"));
+        assert!(!filtered.contains_key("second"));
+        assert!(frame(vec![Event::Text("xxx".into())]).0.contains_key("No matching repositories"));
+        let (all, _) = click(field.right_center() - vec2(13.0, 0.0));
+        assert!(all.contains_key("Zürich") && all.contains_key("second"));
+        let (filtered, _) = frame(vec![Event::Text("WORK/FIR".into())]);
+        assert!(!filtered.contains_key("second"));
+        let row = filtered["Zürich"];
+        click(row);
+        assert!(matches!(click(row).1.as_slice(), [Intent::Open(path)] if path == Path::new("/work/first")));
+    }
 
     #[test]
     fn hover_controls_do_not_move_project_or_recent_rows() {

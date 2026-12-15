@@ -102,6 +102,8 @@ app. Porting help is welcome; see [Contributing](#contributing).
 - The **Repositories** sidebar uses the folder name by default. Right-click a saved
   repository and choose **Edit Title…** to give it a custom title in MiniGit. Clear
   the field and save to restore the folder name. The folder itself stays unchanged.
+- Use **Search repositories** at the top of the sidebar to filter saved repositories
+  by title, folder name or path. Click **×** in the search field to show them all.
 - Click a repository's **×** or choose **Remove Repository…** from its context menu.
   The dialog offers **Remove from List** (keeps all files), **Move to Trash** (moves the
   entire folder, including Git history and uncommitted changes, to the system Trash),
