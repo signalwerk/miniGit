@@ -192,7 +192,7 @@ fn visible_files(snap: &crate::git::repo::Snapshot, show_unchanged: bool) -> Vec
 fn file_lists(ui: &mut Ui, repo: &Repo, lists: &mut FileListSettings, tools: ToolAvailability, intents: &mut Vec<Intent>) {
     let snap = repo.snap.as_ref().unwrap();
     // A line selection owns Escape. Don't let Space stage its entire file either.
-    let implicit_focus = repo.diff.as_ref().is_none_or(|v| !v.has_selection());
+    let implicit_focus = repo.diff.as_ref().is_none_or(|v| !v.has_selection() && !v.has_text_selection());
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut lists.tree, "Tree view").on_hover_text("Group files into collapsible folders");
         if ui.checkbox(&mut lists.show_unchanged, "Show unchanged").on_hover_text("Include unchanged tracked files").changed()

@@ -170,11 +170,16 @@ The two status badges show **staged** and **working-tree** changes. Click a badg
 inspect that version. For partially staged files, the diff toolbar also switches
 between **Staged** and **Unstaged**. The checkbox above the list stages or unstages all.
 
-In an **Unstaged** text diff, click or drag across changed lines and choose
-**Stage Lines** or **Discard Lines**. Discard asks for confirmation. Shift-click
-extends the selection, Cmd-click (Ctrl-click on Linux) toggles individual lines,
-and Esc clears it. In **Unified**, select both the removed and added lines to
-take a replacement together. In **Split**, clicking either side selects the pair.
+In any text diff, drag across code to select it. Press **Cmd+C** (**Ctrl+C** on
+Linux) or click **Copy**. Copying leaves the lines marked for staging intact.
+
+In an **Unstaged** text diff, click the checkbox or line number beside a change
+to mark or unmark it. Drag down the line numbers to mark or unmark a range.
+Shift-click extends the range. Choose **Stage Lines** to include the marked
+changes in your next commit, or **Discard Lines** to discard them after confirmation.
+In **Unified**, mark both the removed and added lines to take a replacement
+together. In **Split**, either checkbox marks the pair. **Esc** clears selected
+text first, then marked lines.
 
 In Changes, enable **Tree view** to group files into collapsible folders, or turn
 it off for the flat list. **Show unchanged** adds tracked files without local

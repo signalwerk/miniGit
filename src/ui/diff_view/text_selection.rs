@@ -1,4 +1,4 @@
-//! History selections use display rows, so scrolling a row out of view doesn't lose its text.
+//! Text selections use display rows, so scrolling a row out of view doesn't lose its text.
 use super::{CodeStyle, DiffView, Item};
 use crate::text::TAB_WIDTH;
 use egui::{Galley, Painter, Rect, text::CharIndex};

@@ -102,7 +102,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   deletions and insertions independently, Split picks paired rows. `git/lines.rs`
   uses the displayed pairing, rechecks index and worktree bytes after confirmation,
   then runs `git apply --cached` for stage or `git apply` for discard.
-- **History diff:** keep text selection separate from staging. Endpoints track
+- **Diff selection:** all text diffs support copying. Only presses in changed
+  unstaged gutters start line toggles. Keep gestures independent across drags.
+  Escape clears text before marked lines. Endpoints track
   display rows, source bytes and tab-expanded glyph columns. Rebuilds clear them.
   Copy skips folds and filler cells and stays in the starting Split pane.
 - **Branch drag and drop:** sidebar branch rows use `Sense::click_and_drag` and a

@@ -19,7 +19,6 @@ use text_selection::{Pane, TextHit, TextSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
-    History,
     EditLines,
     ReadOnly,
 }
@@ -218,15 +217,15 @@ impl DiffView {
         }
         self.rebuild_items(s);
         let editable = mode == DiffMode::EditLines && !self.old.lossy && !self.new.lossy;
-        let history = mode == DiffMode::History;
         let clear = (self.has_selection() || self.text.selected()) && !ui.ctx().text_edit_focused()
             && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
             && !shortcuts::take(ui.ctx(), |cmd, _| cmd == Command::Clear).is_empty();
         let outside = ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !ui.max_rect().contains(p)));
-        if !history || clear || outside {
+        let clear_lines = clear && !self.text.selected();
+        if clear || outside {
             self.text = TextSelection::default();
         }
-        if !editable || clear {
+        if !editable || clear_lines {
             self.selection = Selection::default();
         }
         if self.is_binary() {
@@ -257,7 +256,7 @@ impl DiffView {
                 })
         } else { None };
         let action = self.headers(ui, &st, s.unified).or(keyboard);
-        self.body(ui, &st, s.unified, editable, history);
+        self.body(ui, &st, s.unified, editable);
         if self.text.selected() && keys_free(ui.ctx()) && !shortcuts::current(ui.ctx()).1
             && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
             && ui.input(|i| i.events.contains(&egui::Event::Copy))
@@ -265,6 +264,10 @@ impl DiffView {
             ui.ctx().copy_text(self.selected_text());
         }
         action
+    }
+
+    pub fn has_text_selection(&self) -> bool {
+        self.text.selected()
     }
 
     pub fn has_selection(&self) -> bool {
@@ -295,8 +298,8 @@ impl DiffView {
             self.selection.anchor = Some(index);
         }
         self.selection.drag = Some(Drag {
-            subtract: modifiers.command && self.selection.items.contains(&item),
-            initial: if modifiers.command { self.selection.items.clone() } else { HashSet::new() },
+            subtract: !modifiers.shift && self.selection.items.contains(&item),
+            initial: self.selection.items.clone(),
             end: None,
         });
         self.extend_selection(index);
@@ -394,7 +397,7 @@ impl DiffView {
             if right.button("Copy").on_hover_text(format!("Copy selected text ({}C)", super::cmd())).clicked() {
                 ui.ctx().copy_text(self.selected_text());
             }
-            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear selection"), true).clicked() {
+            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear selected text"), true).clicked() {
                 self.text = TextSelection::default();
             }
         }
@@ -402,7 +405,7 @@ impl DiffView {
             let stage = right.button("Stage Lines").on_hover_text(bindings.tip(Command::StageLines, "Stage the selected changes")).clicked();
             let discard = right.button("Discard Lines")
                 .on_hover_text(bindings.tip(Command::DiscardLines, "Discard the selected changes after confirmation")).clicked();
-            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear selection"), true).clicked() {
+            if icon_button(&mut right, "×", &bindings.tip(Command::Clear, "Clear marked lines"), true).clicked() {
                 self.selection = Selection::default();
             }
             let count = self.selection.items.len();
@@ -472,10 +475,10 @@ impl DiffView {
         None
     }
 
-    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool, editable: bool, history: bool) {
+    fn body(&mut self, ui: &mut Ui, st: &CodeStyle, unified: bool, editable: bool) {
         let pal = st.pal;
         let max_line = self.old.len().max(self.new.len());
-        let gutter = st.gutter_width(max_line);
+        let gutter = st.gutter_width(max_line) + if editable { 12.0 } else { 0.0 };
         let body_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(body_rect, 0.0, pal.bg);
         let mut area = egui::ScrollArea::vertical().id_salt("diff-body").auto_shrink([false, false]);
@@ -515,22 +518,32 @@ impl DiffView {
             for index in range {
                 let item = self.items[index];
                 let fold = matches!(item, Item::Fold(..));
-                let sense = if fold { Sense::click() } else if editable || history { Sense::click_and_drag() } else { Sense::hover() };
+                let sense = if fold { Sense::click() } else { Sense::click_and_drag() };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, st.row_h), sense);
-                if editable && !fold && response.contains_pointer() && response.enabled() && ui.input(|i| i.pointer.primary_pressed()) {
+                // Only the gutter starts a line gesture. A drag keeps its original
+                // purpose even when it crosses a gutter or the split divider.
+                let gutters = match item {
+                    _ if !editable || !self.changed(item) => [None, None],
+                    Item::Row(r) => [
+                        self.diff.rows[r].left.map(|_| rect.left()..rect.left() + gutter),
+                        self.diff.rows[r].right.map(|_| rect.center().x..rect.center().x + gutter),
+                    ],
+                    _ => [Some(rect.left()..rect.left() + 2.0 * gutter + 16.0), None],
+                };
+                let in_gutter = response.contains_pointer() && response.enabled()
+                    && ui.ctx().pointer_interact_pos().is_some_and(|pos| gutters.iter().flatten().any(|g| g.contains(&pos.x)));
+                if in_gutter && ui.input(|i| i.pointer.primary_pressed()) {
                     self.start_selection(index, ui.input(|i| i.modifiers));
                     if !ui.input(|i| i.pointer.primary_down()) {
                         self.selection.drag = None;
                     }
                     ui.ctx().request_repaint();
                 }
-                if editable && self.changed(item) && response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if ui.ctx().pointer_hover_pos().is_some_and(|p| p.x < rect.left() + 2.0 * gutter) {
-                        response.clone().on_hover_text(format!("Click or drag to select changes. Shift extends, {}click toggles.", super::cmd()));
-                    }
+                if in_gutter && response.hovered() && !self.text.dragging {
+                    response.clone().on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click or drag to mark or unmark lines. Shift-click extends the range.");
                 }
-                let hit = if history && !fold {
+                let hit = if !fold && (!in_gutter || drag.is_some()) && self.selection.drag.is_none() {
                     self.text.pointer(&response, drag.filter(|(row, _)| *row == index).map(|(_, x)| x))
                 } else { None };
                 let painter = ui.painter_at(rect);
@@ -553,6 +566,10 @@ impl DiffView {
                     Item::Both(r) | Item::Old(r) | Item::New(r) => {
                         self.paint_unified_row(&painter, rect, index, r, gutter, hit, st)
                     }
+                }
+                for g in gutters.into_iter().flatten() {
+                    let center = pos2(g.start + 10.0, rect.center().y);
+                    paint_line_checkbox(&painter, center, self.selection.items.contains(&item), st);
                 }
             }
         });
@@ -654,6 +671,18 @@ impl DiffView {
     }
 }
 
+fn paint_line_checkbox(painter: &egui::Painter, center: egui::Pos2, checked: bool, st: &CodeStyle) {
+    let color = if checked { st.pal.bg } else { st.pal.gutter_fg };
+    let rect = Rect::from_center_size(center, vec2(12.0, 12.0));
+    painter.rect_stroke(rect, 2.5, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    if checked {
+        let corner = center + vec2(-1.0, 3.0);
+        let stroke = Stroke::new(1.6, color);
+        painter.line_segment([center + vec2(-3.5, 0.0), corner], stroke);
+        painter.line_segment([corner, center + vec2(3.5, -3.0)], stroke);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,12 +726,27 @@ mod tests {
             pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
         };
         let (_, pos) = frame(&mut v, vec![]);
-        let (a, b) = (pos["removed"], pos["inserted"]);
+        let (a, b) = (pos2(10.0, pos["removed"].y), pos2(10.0, pos["inserted"].y));
         frame(&mut v, vec![Event::PointerMoved(a), button(a, true)]);
         assert_eq!(v.selection.items, HashSet::from([Item::Old(1)]));
         frame(&mut v, vec![Event::PointerMoved(b)]);
-        let (_, pos) = frame(&mut v, vec![button(b, false)]);
+        frame(&mut v, vec![button(b, false)]);
+        let (from, to) = (pos["removed"], pos["inserted"]);
+        frame(&mut v, vec![Event::PointerMoved(from), button(from, true)]);
+        frame(&mut v, vec![Event::PointerMoved(to)]);
+        frame(&mut v, vec![button(to, false)]);
+        let text = v.selected_text();
+        assert!(text.contains('\n'));
         assert_eq!(v.selection.items, HashSet::from([Item::Old(1), Item::New(1)]));
+        for count in [1, 2] {
+            frame(&mut v, vec![Event::PointerMoved(a), button(a, true)]);
+            frame(&mut v, vec![button(a, false)]);
+            assert_eq!(v.selection.items.len(), count);
+            assert!(v.selection.items.contains(&Item::New(1)));
+            assert_eq!(v.selected_text(), text);
+        }
+        let (_, pos) = frame(&mut v, vec![Event::Copy]);
+        assert!(pos.contains_key("Copy"));
         for (label, expected) in [("Stage Lines", Action::Stage), ("Discard Lines", Action::Discard)] {
             let p = pos[label];
             frame(&mut v, vec![Event::PointerMoved(p), button(p, true)]);
@@ -711,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn history_copies_source_text_by_glyph_in_both_layouts() {
+    fn copies_source_text_by_glyph_in_both_layouts_and_modes() {
         use egui::{Event, OutputCommand, PointerButton, text::CharIndex};
         let button = |pos, pressed| Event::PointerButton {
             pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
@@ -728,7 +772,7 @@ mod tests {
             OutputCommand::CopyText(text) => Some(text),
             _ => None,
         });
-        for unified in [true, false] {
+        for (unified, mode) in [true, false].into_iter().flat_map(|u| [DiffMode::ReadOnly, DiffMode::EditLines].map(|m| (u, m))) {
             let mut v = view("café\tone\n\noldest\nfinish\n", "café\tone\n\nnewest\nextra\nfinish\n");
             let ctx = egui::Context::default();
             let mut settings = DiffSettings { unified, collapse: false, ..Default::default() };
@@ -738,7 +782,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
                     ..Default::default()
                 }, |ui| {
-                    assert_eq!(v.ui(ui, &mut settings, DiffMode::History, |_| {}), None);
+                    assert_eq!(v.ui(ui, &mut settings, mode, |_| {}), None);
                     assert!(!v.has_selection());
                 });
                 out.textures_delta.clear();
