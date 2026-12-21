@@ -146,6 +146,11 @@ means some changes are staged: click to stage the remaining changes, or right-cl
 and choose **Unstage**. Folder checkboxes apply to their changed files. Conflicted
 files must be resolved before staging.
 
+Right-click a file or folder and choose **Ignore** to add a rule to the repository’s
+root `.gitignore`. Choose just that path, the same name anywhere, or a file extension.
+**Custom Pattern…** lets you edit the rule before adding it. Git keeps tracking
+files already in the index. Review and stage `.gitignore` to share your rules.
+
 Click a file or folder to select it. **Cmd-click** toggles a row and sets the
 anchor for the next range. **Shift-click** selects from the anchor through the
 clicked row. **Cmd-Shift-click** adds that range to the existing selection.

@@ -254,8 +254,11 @@ fn file_tree(
             let (staged, unstaged) = aggregate_status(&children);
             status_cell(ui, staged, "Staged changes in this folder", None, &mut row_actions);
             status_cell(ui, unstaged, "Working-tree changes in this folder", None, &mut row_actions);
+            let label_left = ui.cursor().left();
             ui.add(egui::Label::new(name).truncate().selectable(false));
             let rect = ui.min_rect().with_min_x(content_left).with_max_x(ui.max_rect().right());
+            ui.interact(rect.with_min_x(label_left), id.with("menu"), egui::Sense::click())
+                .context_menu(|ui| ignore_menu(ui, path, true, &mut row_actions));
             if navigation.selected.contains(&key) {
                 ui.painter().set(background, egui::Shape::rect_filled(rect, 4.0, crate::theme::palette(ui.ctx()).accent_bg));
             }
@@ -471,6 +474,8 @@ fn file_entry(
             }
         }
         ui.separator();
+        ignore_menu(ui, &f.path, false, intents);
+        ui.separator();
         if ui.button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }).clicked() {
             intents.push(Intent::Reveal(Some(f.path.clone())));
         }
@@ -479,6 +484,34 @@ fn file_entry(
         }
     });
     response.on_hover_text(if f.kind == Kind::Conflict { format!("{}\nConflict: {}", f.path, f.conflict_label()) } else { f.path.clone() })
+}
+
+fn ignore_menu(ui: &mut Ui, path: &str, folder: bool, intents: &mut Vec<Intent>) {
+    use crate::git::ignore;
+
+    ui.menu_button("Ignore", |ui| {
+        let name = super::split_path(path).0;
+        let exact = ignore::exact(path, folder);
+        let mut preset = |label: &str, pattern: String| {
+            let issue = ignore::problem(&pattern);
+            let button = ui.add_enabled(issue.is_none(), egui::Button::new(label));
+            if button.on_hover_text(format!("Add {pattern} to .gitignore")).clicked() {
+                intents.push(Intent::Run(crate::app::Op::Ignore(pattern)));
+            }
+        };
+        preset(if folder { "This Folder Only" } else { "This File Only" }, exact.clone());
+        let target = if folder { "All Folders" } else { "Anything" };
+        preset(&format!("{target} Named “{name}”"), ignore::anywhere(name, folder));
+        if !folder && let Some(ext) = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+            preset(&format!("All .{ext} Files"), ignore::extension(ext));
+        }
+        ui.separator();
+        if ui.button("Custom Pattern…").clicked() {
+            intents.push(Intent::CustomIgnore(exact));
+        }
+        ui.separator();
+        hint(ui, "Tracked files stay tracked.");
+    });
 }
 
 fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, intents: &mut Vec<Intent>) {
@@ -682,6 +715,20 @@ mod tests {
         let mut list = ListHarness::new(paths.iter().map(|p| file(p, '.', 'M', Kind::Tracked)).collect(), tree);
         list.frame(vec![], None, false);
         list
+    }
+
+    #[test]
+    fn right_click_opens_file_and_folder_menus_without_staging() {
+        for tree in [false, true] {
+            let mut l = list(&["logs/app.log"], tree);
+            let pos = egui::pos2(105.0, 12.0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Secondary, modifiers: Modifiers::NONE,
+            };
+            l.frame(vec![egui::Event::PointerMoved(pos), click(true)], None, false);
+            assert!(l.frame(vec![click(false)], None, false).0.is_empty());
+            assert!(egui::Popup::is_any_open(&l.ctx), "tree={tree}");
+        }
     }
 
     #[test]

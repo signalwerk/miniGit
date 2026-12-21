@@ -6,6 +6,7 @@
 //! answered by MiniGit itself acting as `GIT_ASKPASS` / `SSH_ASKPASS`
 //! (see `crate::askpass`).
 
+pub mod ignore;
 pub mod lines;
 pub mod parse;
 pub mod repo;

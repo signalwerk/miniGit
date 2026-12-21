@@ -173,6 +173,7 @@ pub enum Intent {
     PushTag(String),
     PushAllTags,
     DeleteRemoteTag(String),
+    CustomIgnore(String),
     AddRemote,
     EditRemote(Remote),
     RemoveRemote(String),
@@ -210,6 +211,7 @@ pub enum Op {
     RenameBranch { old: String, new: String },
     Merge { rev: String, no_ff: bool },
     CreateTag { name: String, target: Option<String>, message: String, push: bool },
+    Ignore(String),
     AddRemote { name: String, url: String },
     EditRemote { remote: Remote, url: String },
 }
@@ -1047,6 +1049,9 @@ impl MiniGitApp {
                 };
                 self.run("Push tags", After::Refresh, move |g, r| repo::push_all_tags(g, r, &remote));
             }
+            Intent::CustomIgnore(pattern) => {
+                self.dialog = Some(Dialog::CustomIgnore { pattern, focus: true });
+            }
             Intent::AddRemote => {
                 let name = if snap.as_ref().is_some_and(|s| s.remotes.is_empty()) { "origin" } else { "" };
                 self.dialog = Some(Dialog::AddRemote { name: name.into(), url: String::new(), focus: true });
@@ -1214,6 +1219,9 @@ impl MiniGitApp {
                     _ => After::Refresh,
                 };
                 self.run("Create tag", after, move |g, r| repo::create_tag(g, r, &name, target.as_deref(), &message));
+            }
+            Op::Ignore(pattern) => {
+                self.run("Update .gitignore", After::Refresh, move |_, root| crate::git::ignore::append(root, &pattern))
             }
             Op::AddRemote { name, url } => {
                 self.run("Add remote", After::Refresh, move |g, r| repo::add_remote(g, r, &name, &url))

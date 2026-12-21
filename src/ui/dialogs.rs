@@ -22,6 +22,7 @@ pub enum Dialog {
     RenameBranch { old: String, name: String, focus: bool },
     Merge { branch: String, no_ff: bool },
     NewTag { name: String, target: String, message: String, push: bool, can_push: bool, focus: bool },
+    CustomIgnore { pattern: String, focus: bool },
     AddRemote { name: String, url: String, focus: bool },
     EditRemote { remote: Remote, url: String, focus: bool, reveal: bool },
     Confirm { title: String, message: String, confirm: String, danger: bool, intent: Box<Intent> },
@@ -280,6 +281,23 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
                             message: message.clone(),
                             push: *push && *can_push,
                         }));
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        result = DialogResult::Close;
+                    }
+                });
+            }
+            Dialog::CustomIgnore { pattern, focus } => {
+                dialog_title(ui, "Custom Ignore Pattern");
+                field_label(ui, "Pattern for the repository’s .gitignore");
+                text_field(ui, pattern, "*.log", focus);
+                let issue = crate::git::ignore::problem(pattern);
+                problem(ui, issue, !pattern.is_empty());
+                hint(ui, "Use /build/ for a folder at the root or *.log for logs anywhere. Tracked files stay tracked.");
+                dialog_footer(ui, |ui| {
+                    let ok = issue.is_none();
+                    if primary_button(ui, "Add Pattern", ok).clicked() || (ok && enter(ui)) {
+                        result = DialogResult::Submit(Intent::Run(Op::Ignore(pattern.clone())));
                     }
                     if secondary_button(ui, "Cancel").clicked() {
                         result = DialogResult::Close;

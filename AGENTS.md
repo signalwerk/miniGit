@@ -125,6 +125,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   folders. Explicit clearing survives refresh. Space applies checkbox logic once to
   the deduplicated selection (literal Git paths). Cmd+Space toggles only the focused
   row. Cancel egui's directional focus traversal when consuming arrows.
+- **Ignore:** Changes presets escape literal paths in `git/ignore.rs`. Only custom
+  patterns accept raw globs. Append to the root `.gitignore` on the serial worker
+  without following symlinks, staging rules or untracking files.
 - **History navigation:** click local/remote branches or tags to browse their scoped
   history without checkout; no History sidebar row. `Repo.history_ref` stores a fully
   qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale
