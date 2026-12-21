@@ -1,9 +1,9 @@
 //! Repository queries and operations on top of [`Git`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::parse::{self, Branch, ChangedFile, Commit, FileStatus, Head, Remote, Tag};
+use super::parse::{self, Branch, ChangedFile, Commit, Direction, FileStatus, Head, Remote, Tag};
 use super::{Git, GitError};
 
 /// An operation in progress that needs finishing or aborting.
@@ -98,6 +98,37 @@ pub fn snapshot(git: &Git, root: &Path, all_branches: bool, limit: usize) -> Res
     snapshot_history(git, root, &if all_branches { HistoryScope::All } else { HistoryScope::Head }, limit)
 }
 
+// Prefer the checked-out branch when several locals track the selected remote.
+fn history_pair<'a>(scope: &HistoryScope, branches: &'a [Branch]) -> Option<(&'a str, &'a str)> {
+    let branch = branches.iter().filter(|b| !b.remote).filter(|b| match scope {
+        HistoryScope::Head | HistoryScope::All => b.head,
+        HistoryScope::Reference(r) if r.starts_with("refs/remotes/") => b.upstream_ref.as_ref() == Some(r),
+        HistoryScope::Reference(r) => r.strip_prefix("refs/heads/") == Some(b.name.as_str()),
+    }).max_by_key(|b| b.head)?;
+    let upstream = branch.upstream_ref.as_deref()?;
+    (upstream.starts_with("refs/remotes/") && !branch.track.is_empty() && branch.track != "gone")
+        .then_some((&branch.name, upstream))
+}
+
+fn mark_directions(git: &Git, root: &Path, log: &mut [Commit], local: &str, upstream: &str, scope: &HistoryScope) {
+    // Limit the walk to the displayed history. For a single ref, count only its side.
+    let mut cmd = git.cmd(root).args(["rev-list", "--left-right", "--date-order"]);
+    if let HistoryScope::Reference(r) = scope {
+        cmd = cmd.arg(if r == upstream { "--right-only" } else { "--left-only" });
+    }
+    let range = format!("refs/heads/{local}...{upstream}");
+    let Ok(raw) = cmd.args([&format!("-n{}", log.len()), range.as_str(), "--"]).quiet().text() else {
+        return;
+    };
+    let directions: HashMap<_, _> = raw.lines().filter_map(|line| {
+        line.strip_prefix('<').map(|hash| (hash, Direction::Push))
+            .or_else(|| line.strip_prefix('>').map(|hash| (hash, Direction::Pull)))
+    }).collect();
+    for commit in log {
+        commit.direction = directions.get(commit.hash.as_str()).copied();
+    }
+}
+
 pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usize) -> Result<Snapshot, GitError> {
     let git_dir = PathBuf::from(
         git.cmd(root).args(["rev-parse", "--absolute-git-dir"]).quiet().text()?.trim(),
@@ -126,7 +157,8 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
             .text()?,
     );
     let remotes = remotes(git, root)?;
-    let log = if head.unborn() && *scope == HistoryScope::Head {
+    let pair = history_pair(scope, &branches);
+    let mut log = if head.unborn() && *scope == HistoryScope::Head {
         Vec::new()
     } else {
         let mut cmd = git.cmd(root).args([
@@ -138,7 +170,10 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
             &format!("-n{limit}"),
         ]);
         cmd = match scope {
-            HistoryScope::Head => cmd.args(["HEAD", "--"]),
+            HistoryScope::Head => match pair {
+                Some((_, upstream)) if head.behind > 0 => cmd.args(["HEAD", upstream, "--"]),
+                _ => cmd.args(["HEAD", "--"]),
+            },
             HistoryScope::All => {
                 let cmd = cmd.args(["--branches", "--remotes", "--tags"]);
                 if head.unborn() { cmd } else { cmd.arg("HEAD") }
@@ -148,6 +183,9 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
         // An empty repository has nothing to log; treat that as no history.
         cmd.quiet().text().map(|s| parse::log(&s)).unwrap_or_default()
     };
+    if let Some((local, upstream)) = pair && !log.is_empty() {
+        mark_directions(git, root, &mut log, local, upstream, scope);
+    }
     let state = if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
         RepoState::Rebasing
     } else if git_dir.join("MERGE_HEAD").exists() {
@@ -836,13 +874,38 @@ mod tests {
         commit(&git, &root, "Add b", false).unwrap();
         let snap = snapshot(&git, &root, false, 100).unwrap();
         assert_eq!(snap.head.ahead, 1);
+        assert_eq!(snap.log[0].direction, Some(Direction::Push));
+        assert!(snap.log[1..].iter().all(|c| c.direction.is_none()));
         push(&git, &root, &snap, PushOptions::default()).unwrap();
         let ccfg = |k: &str, v: &str| git.cmd(&copy).args(["config", k, v]).run().unwrap();
         ccfg("user.name", "Test");
         ccfg("user.email", "test@example.com");
         fetch(&git, &copy).unwrap();
-        assert_eq!(snapshot(&git, &copy, false, 100).unwrap().head.behind, 1);
+        let behind = snapshot(&git, &copy, false, 100).unwrap();
+        assert_eq!(behind.head.behind, 1);
+        assert_eq!(behind.log[0].direction, Some(Direction::Pull));
+        assert_eq!(behind.log[0].subject, "Add b");
+
+        // A differently named local branch diverges from the same upstream.
+        create_branch(&git, &copy, "local-work", None, true).unwrap();
+        git.cmd(&copy).args(["branch", "--set-upstream-to", &format!("origin/{main}")]).run().unwrap();
+        git.cmd(&copy).args(["commit", "--allow-empty", "-m", "Local work"]).run().unwrap();
+        for all in [false, true] {
+            let snap = snapshot(&git, &copy, all, 100).unwrap();
+            assert_eq!(snap.log.iter().filter(|c| c.direction.is_some()).count(), 2);
+            assert!(snap.log.iter().any(|c| c.subject == "Local work" && c.direction == Some(Direction::Push)));
+            assert!(snap.log.iter().any(|c| c.subject == "Add b" && c.direction == Some(Direction::Pull)));
+        }
+        for (reference, direction) in [
+            ("refs/heads/local-work".to_owned(), Direction::Push),
+            (format!("refs/remotes/origin/{main}"), Direction::Pull),
+        ] {
+            let snap = snapshot_history(&git, &copy, &HistoryScope::Reference(reference), 1).unwrap();
+            assert_eq!(snap.log[0].direction, Some(direction));
+        }
+        checkout(&git, &copy, &main).unwrap();
         pull(&git, &copy, PullMode::Merge).unwrap();
+        assert!(snapshot(&git, &copy, false, 100).unwrap().log.iter().all(|c| c.direction.is_none()));
         assert!(copy.join("b.txt").exists());
 
         std::fs::write(copy.join("b.txt"), "changed\n").unwrap();

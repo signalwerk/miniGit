@@ -5,7 +5,7 @@ use egui::{Align2, Color32, FontId, Margin, RichText, Sense, Ui, pos2, vec2};
 use super::diff_view::DiffMode;
 use super::{file_row, files};
 use crate::app::{Intent, Repo, Selection, ToolAvailability};
-use crate::git::parse::Commit;
+use crate::git::parse::{Commit, Direction};
 use crate::theme::Palette;
 
 pub fn ui(
@@ -274,7 +274,18 @@ fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: 
     let clip = egui::Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 8.0, rect.top() + 22.0));
     p.with_clip_rect(clip).galley(pos2(x, top - 8.0), subject, pal.text);
     let meta = format!("{}  ·  {}  ·  {}", c.short, c.author, c.relative);
-    p.with_clip_rect(rect.shrink2(vec2(8.0, 0.0))).text(
+    let mut tooltip = format!("{}\n{} <{}>\n{}", c.subject, c.author, c.email, c.date);
+    let mut meta_rect = rect.shrink2(vec2(8.0, 0.0));
+    if let Some(direction) = c.direction {
+        let (arrow, description) = match direction {
+            Direction::Push => ("↑", "Outgoing commit · only on the local side"),
+            Direction::Pull => ("↓", "Incoming commit · only on the upstream side"),
+        };
+        tooltip.push_str(&format!("\n{arrow} {description}"));
+        p.text(pos2(meta_rect.right(), rect.top() + 31.0), Align2::RIGHT_CENTER, arrow, FontId::proportional(15.0), pal.text_dim);
+        meta_rect.max.x -= 19.0;
+    }
+    p.with_clip_rect(meta_rect).text(
         pos2(rect.left() + 10.0, rect.top() + 31.0),
         Align2::LEFT_CENTER,
         meta,
@@ -282,7 +293,7 @@ fn commit_row(ui: &mut Ui, c: &Commit, selected: bool, remotes: &[String], pal: 
         pal.text_dim,
     );
     let context_tag = ui.ctx().data(|data| data.get_temp::<String>(tag_id));
-    (response.on_hover_text(format!("{}\n{} <{}>\n{}", c.subject, c.author, c.email, c.date)), context_tag)
+    (response.on_hover_text(tooltip), context_tag)
 }
 
 /// Badge text and colours for a decoration like `HEAD -> main`, `origin/x`, `tag: v1`.
@@ -308,7 +319,7 @@ mod tests {
     fn tag_context_keeps_the_exact_badge_name_until_another_right_click() {
         let ctx = egui::Context::default();
         let commit = Commit {
-            hash: "abcdef".into(), short: "abc".into(), parents: Vec::new(), author: "Test".into(),
+            direction: None, hash: "abcdef".into(), short: "abc".into(), parents: Vec::new(), author: "Test".into(),
             email: "test@example.com".into(), date: String::new(), relative: String::new(),
             refs: vec!["tag: releases/one".into(), "tag: releases/two".into()], subject: "Tagged commit".into(),
         };

@@ -193,6 +193,11 @@ checking it out. The selected reference is highlighted. Double-click a branch to
 it out, or use its context menu. **All branches** shows the combined history;
 `Mod+2` returns to History and `Mod+1` returns to Changes.
 
+In History, **↑** marks local commits to push and **↓** marks incoming commits to
+pull. Shared commits have no arrow. **Fetch** updates the comparison. Default
+History includes incoming commits, and **All branches** uses the checked-out
+branch and its upstream for the arrows.
+
 Drag across text in a commit’s diff, then press **Cmd+C** (**Ctrl+C** on Linux)
 or click **Copy**. In **Split**, the selection stays on the side where you started.
 Copy preserves tabs and skips line numbers, diff markers and collapsed lines.

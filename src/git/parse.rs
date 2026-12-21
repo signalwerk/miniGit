@@ -147,8 +147,15 @@ pub fn status(raw: &[u8]) -> (Head, Vec<FileStatus>) {
     (head, files)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Push,
+    Pull,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
+    pub direction: Option<Direction>,
     pub hash: String,
     pub short: String,
     pub parents: Vec<String>,
@@ -175,6 +182,7 @@ pub fn log(raw: &str) -> Vec<Commit> {
                 return None;
             }
             Some(Commit {
+                direction: None,
                 hash: f[0].to_owned(),
                 short: f[1].to_owned(),
                 parents: f[2].split_whitespace().map(str::to_owned).collect(),
@@ -194,6 +202,7 @@ pub struct Branch {
     /// Short name, e.g. `main` or `origin/main`.
     pub name: String,
     pub remote: bool,
+    pub upstream_ref: Option<String>,
     pub upstream: Option<String>,
     /// e.g. `ahead 1, behind 2` or `gone`.
     pub track: String,
@@ -210,7 +219,7 @@ impl Branch {
 }
 
 pub const REF_FORMAT: &str =
-    "--format=%(refname)%00%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(objectname:short)%00%(contents:subject)";
+    "--format=%(refname)%00%(upstream)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(objectname:short)%00%(contents:subject)";
 
 /// Parse `git for-each-ref` with [`REF_FORMAT`] over `refs/heads` and `refs/remotes`.
 pub fn branches(raw: &str) -> Vec<Branch> {
@@ -226,8 +235,9 @@ pub fn branches(raw: &str) -> Vec<Branch> {
                 return None;
             }
             Some(Branch {
-                name: f[0].strip_prefix(if remote { "refs/remotes/" } else { "refs/heads/" }).unwrap_or(f[1]).to_owned(),
+                name: f[0].strip_prefix(if remote { "refs/remotes/" } else { "refs/heads/" }).unwrap_or(f[0]).to_owned(),
                 remote,
+                upstream_ref: (!f[1].is_empty()).then(|| f[1].to_owned()),
                 upstream: (!f[2].is_empty()).then(|| f[2].to_owned()),
                 track: f[3].to_owned(),
                 head: f[4] == "*",
@@ -378,9 +388,9 @@ def\0de\0\0Bob\0b@x\x002026-01-01 09:00\x003 days ago\0\0Initial commit\x1e\n";
 
     #[test]
     fn parses_refs_and_tags() {
-        let raw = "refs/heads/main\0heads/main\0origin/main\0ahead 1\0*\0abc\0Subject\n\
-refs/remotes/origin/HEAD\0origin\0\0\0 \0abc\0Subject\n\
-refs/remotes/origin/feature/x\0origin/feature/x\0\0\0 \0def\0Other\n";
+        let raw = "refs/heads/main\0refs/remotes/origin/main\0origin/main\0ahead 1\0*\0abc\0Subject\n\
+refs/remotes/origin/HEAD\0\0\0\0 \0abc\0Subject\n\
+refs/remotes/origin/feature/x\0\0\0\0 \0def\0Other\n";
         let b = branches(raw);
         assert_eq!(b.len(), 2);
         assert!(b[0].head && !b[0].remote);

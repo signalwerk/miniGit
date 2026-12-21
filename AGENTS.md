@@ -133,6 +133,9 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
   qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale
   scope results are discarded and refreshed. Double-click checkout and drag merging remain.
   Ref parsers strip known prefixes, rather than Git's ambiguous `refname:short` names.
+- **History arrows:** Head includes fetched upstream commits when behind. Head and
+  All compare the current branch to its upstream via `rev-list --left-right`.
+  Explicit refs stay scoped. Match local and remote pairs by full upstream ref.
 - **Ref folders:** sidebar branches (including remote names) and tags split `/` into
   collapsible folders through `ui/files.rs`. Labels show only the leaf; intents and
   tooltips retain full names. Folder IDs are scoped by repository and ref section.

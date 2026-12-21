@@ -431,7 +431,7 @@ mod tests {
     use super::*;
 
     fn branch(name: &str, head: bool) -> Branch {
-        Branch { name: name.into(), remote: name.starts_with("origin/"), upstream: None,
+        Branch { name: name.into(), remote: name.starts_with("origin/"), upstream_ref: None, upstream: None,
             track: String::new(), head, oid: "abc123".into(), subject: String::new() }
     }
 
