@@ -235,6 +235,11 @@ fn file_tree(
     navigation.sync_preview(selection);
     let mut row_actions = Vec::new();
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+    let selected_files = if popup_was_open && navigation.selected.len() > 1 {
+        files.iter().filter(|f| navigation.selected.contains(&ListKey::File(f.path.clone()))
+            || f.path.match_indices('/').any(|(i, _)| navigation.selected.contains(&ListKey::Folder(f.path[..i].into()))))
+            .collect::<Vec<_>>()
+    } else { Vec::new() };
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let mut rows = Vec::new();
     files::show_with_controls(ui, "working-files", tree, &paths, |ui, entry| match entry {
@@ -242,7 +247,7 @@ fn file_tree(
             let file = &files[index];
             let key = ListKey::File(file.path.clone());
             let highlight = navigation.selected.contains(&key);
-            let response = ui.push_id(&file.path, |ui| file_entry(ui, highlight, file, tree, tools, &mut row_actions)).inner;
+            let response = ui.push_id(&file.path, |ui| file_entry(ui, highlight, file, tree, tools, &selected_files, &mut row_actions)).inner;
             rows.push(ListRow { key, rect: response.rect, indices: vec![index], folder: None });
         }
         files::Entry::Folder { name, path, id, indices } => {
@@ -258,7 +263,10 @@ fn file_tree(
             ui.add(egui::Label::new(name).truncate().selectable(false));
             let rect = ui.min_rect().with_min_x(content_left).with_max_x(ui.max_rect().right());
             ui.interact(rect.with_min_x(label_left), id.with("menu"), egui::Sense::click())
-                .context_menu(|ui| ignore_menu(ui, path, true, &mut row_actions));
+                .context_menu(|ui| {
+                    stash_paths_button(ui, &children, navigation.selected.contains(&key), &selected_files, &mut row_actions);
+                    ignore_menu(ui, path, true, &mut row_actions);
+                });
             if navigation.selected.contains(&key) {
                 ui.painter().set(background, egui::Shape::rect_filled(rect, 4.0, crate::theme::palette(ui.ctx()).accent_bg));
             }
@@ -385,6 +393,7 @@ fn file_entry(
     f: &FileStatus,
     tree: bool,
     tools: ToolAvailability,
+    selected_files: &[&FileStatus],
     intents: &mut Vec<Intent>,
 ) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
@@ -474,6 +483,7 @@ fn file_entry(
             }
         }
         ui.separator();
+        stash_paths_button(ui, &[f], selected, selected_files, intents);
         ignore_menu(ui, &f.path, false, intents);
         ui.separator();
         if ui.button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }).clicked() {
@@ -484,6 +494,17 @@ fn file_entry(
         }
     });
     response.on_hover_text(if f.kind == Kind::Conflict { format!("{}\nConflict: {}", f.path, f.conflict_label()) } else { f.path.clone() })
+}
+
+fn stash_paths_button(ui: &mut Ui, files: &[&FileStatus], selected: bool, group: &[&FileStatus], intents: &mut Vec<Intent>) {
+    let multi = selected && !group.is_empty();
+    let files = if multi { group } else { files };
+    let changed: Vec<_> = files.iter().copied().filter(|f| f.staged() || f.unstaged()).collect();
+    if !changed.is_empty() && ui.button(if multi { "Stash Selected Changes…" } else { "Stash Changes…" }).clicked() {
+        let mut paths = unstage_paths(&changed);
+        paths.extend(changed.iter().filter(|f| !f.staged()).map(|f| f.path.clone()));
+        intents.push(Intent::NewStash(paths));
+    }
 }
 
 fn ignore_menu(ui: &mut Ui, path: &str, folder: bool, intents: &mut Vec<Intent>) {
@@ -1025,7 +1046,7 @@ mod tests {
             remotes: Vec::new(),
             state: RepoState::Normal,
             log: Vec::new(),
-            history_scope: crate::git::repo::HistoryScope::Head,
+            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head,
             merge_msg: None,
         };
         let files = visible_files(&snapshot, true);
@@ -1081,7 +1102,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    row = file_entry(ui, false, &f, false, ToolAvailability { diff: false, merge: false }, &mut intents).rect;
+                    row = file_entry(ui, false, &f, false, ToolAvailability { diff: false, merge: false }, &[], &mut intents).rect;
                 },
             );
             let badges: Vec<_> = output

@@ -18,6 +18,8 @@ pub fn ui(
     let crate::app::Settings { diff, files: lists, history_all: all_branches, .. } = settings;
     let pal = crate::theme::palette(ui.ctx());
     let Some(snap) = repo.snap.clone() else { return };
+    let stashes = repo.view == crate::app::View::Stashes;
+    let mut show_preview = true;
     let scope = repo.history_scope(*all_branches);
     let history_ready = snap.history_scope == scope;
 
@@ -27,6 +29,10 @@ pub fn ui(
         .size_range(260.0..=720.0)
         .frame(egui::Frame::new().fill(pal.bg))
         .show(ui, |ui| {
+            if stashes {
+                show_preview = super::stashes::list(ui, repo, &snap, intents);
+                return;
+            }
             egui::Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title = match &scope {
@@ -111,13 +117,14 @@ pub fn ui(
         });
 
     egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(pal.bg)).show(ui, |ui| {
+        if !show_preview { return; }
         let Some(detail) = repo.detail.clone() else {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 if repo.selected_commit.is_some() {
                     ui.spinner();
                 } else {
-                    ui.label(RichText::new("Select a commit").color(pal.text_dim));
+                    ui.label(RichText::new(if stashes { "Select a stash to preview it" } else { "Select a commit" }).color(pal.text_dim));
                 }
             });
             return;
@@ -125,6 +132,10 @@ pub fn ui(
         egui::Panel::top(crate::ui::window_id(ui.ctx(), "commit-detail"))
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(14, 10)))
             .show(ui, |ui| {
+                if stashes && let Some(entry) = snap.stashes.iter().find(|s| s.hash == detail.hash) {
+                    ui.horizontal_wrapped(|ui| super::stashes::actions(ui, &snap, entry, intents));
+                    ui.add_space(8.0);
+                }
                 let (subject, body) = detail.message.split_once('\n').unwrap_or((&detail.message, ""));
                 ui.add(egui::Label::new(RichText::new(subject).size(16.0).strong()).wrap());
                 let body = body.trim();
@@ -147,7 +158,7 @@ pub fn ui(
                     {
                         intents.push(Intent::Copy(detail.hash.clone()));
                     }
-                    if detail.parents.len() > 1 {
+                    if !stashes && detail.parents.len() > 1 {
                         ui.label(RichText::new(format!("merge of {} parents", detail.parents.len())).color(pal.text_dim));
                     }
                     if detail.committer != detail.author {
@@ -155,13 +166,27 @@ pub fn ui(
                     }
                 });
             });
+        let staged = Selection::showing_index(&detail, repo.selection.as_ref());
+        let shown = if staged { &detail.stash_index } else { &detail.files };
         egui::Panel::left(crate::ui::window_id(ui.ctx(), "commit-files"))
             .resizable(true)
             .default_size(210.0)
             .size_range(150.0..=480.0)
             .frame(egui::Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 6)))
             .show(ui, |ui| {
-                ui.label(RichText::new(format!("{} changed file{}", detail.files.len(), if detail.files.len() == 1 { "" } else { "s" }))
+                if stashes && !detail.stash_index.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, label) in [(false, "Working tree"), (true, "Staged")] {
+                            let next = Selection::preview(&detail, repo.selection.as_ref(), index);
+                            if ui.add_enabled(next.is_some(), egui::Button::selectable(index == staged, label)).clicked()
+                                && let Some(sel) = next
+                            {
+                                intents.push(Intent::Select(sel));
+                            }
+                        }
+                    });
+                }
+                ui.label(RichText::new(format!("{} changed file{}", shown.len(), if shown.len() == 1 { "" } else { "s" }))
                     .size(12.5)
                     .strong()
                     .color(pal.text_dim));
@@ -169,14 +194,10 @@ pub fn ui(
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let paths: Vec<&str> = detail.files.iter().map(|f| f.path.as_str()).collect();
+                    let paths: Vec<&str> = shown.iter().map(|f| f.path.as_str()).collect();
                     ui.push_id(&repo.root, |ui| files::show(ui, "commit-files", lists.tree, &paths, |ui, index, tree| {
-                        let file = &detail.files[index];
-                        let sel = Selection::CommitFile {
-                            hash: detail.hash.clone(),
-                            parent: detail.parents.first().cloned(),
-                            file: file.clone(),
-                        };
+                        let file = &shown[index];
+                        let sel = Selection::from_detail(&detail, file, staged);
                         let selected = repo.selection.as_ref() == Some(&sel);
                         let path = if tree { super::split_path(&file.path).0 } else { &file.path };
                         let label = match &file.orig {

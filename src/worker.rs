@@ -18,6 +18,7 @@ use crate::text::TextDoc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum After {
     Refresh,
+    StashApplied,
     /// Clear the commit message box, then refresh.
     Committed,
     /// Open this repository (after clone / init).
@@ -40,7 +41,7 @@ pub enum Done {
     Snapshot { root: PathBuf, result: Result<Box<Snapshot>, GitError> },
     Op { label: String, result: Result<String, GitError>, after: After },
     Diff { generation: u64, result: Result<DiffData, GitError> },
-    Commit { hash: String, result: Result<CommitDetail, GitError> },
+    Commit { hash: String, stash: bool, result: Result<CommitDetail, GitError> },
     /// An external tool finished. `resolve` names a conflicted file it resolved.
     Tool { result: Result<String, String>, resolve: Option<String> },
 }

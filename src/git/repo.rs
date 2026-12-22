@@ -56,6 +56,7 @@ pub struct Snapshot {
     pub remotes: Vec<Remote>,
     pub state: RepoState,
     pub log: Vec<Commit>,
+    pub stashes: Vec<super::stash::Stash>,
     pub history_scope: HistoryScope,
     /// Prepared merge message (`.git/MERGE_MSG`), if any.
     pub merge_msg: Option<String>,
@@ -217,6 +218,7 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
         remotes,
         state,
         log,
+        stashes: super::stash::list(git, root)?,
         history_scope: scope.clone(),
         merge_msg,
     })
@@ -283,6 +285,7 @@ pub struct CommitDetail {
     pub date: String,
     pub message: String,
     pub files: Vec<ChangedFile>,
+    pub stash_index: Vec<ChangedFile>,
 }
 
 pub fn commit_detail(git: &Git, root: &Path, hash: &str) -> Result<CommitDetail, GitError> {
@@ -314,6 +317,7 @@ pub fn commit_detail(git: &Git, root: &Path, hash: &str) -> Result<CommitDetail,
         date: f[4].to_owned(),
         message: f[5].trim().to_owned(),
         files: parse::name_status(&raw),
+        stash_index: Vec::new(),
     })
 }
 

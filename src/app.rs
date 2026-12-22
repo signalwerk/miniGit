@@ -10,6 +10,7 @@ use egui::{Align, Key, Layout, Margin, RichText, Stroke, Ui, ViewportCommand};
 
 use crate::askpass::{AskPass, Prompt, PromptKind};
 use crate::git::lines;
+use crate::git::stash::{self, Draft, Stash};
 use crate::git::parse::{Branch, ChangedFile, FileStatus, Kind, Remote};
 use crate::git::repo::{self, CommitDetail, HistoryScope, PullMode, PushOptions, RepoState, Resolution, Snapshot, Source};
 use crate::git::{AskPassEnv, Git, GitError};
@@ -110,6 +111,7 @@ impl Settings {
 pub enum View {
     Changes,
     History,
+    Stashes,
 }
 
 /// What the diff view shows.
@@ -123,6 +125,28 @@ pub enum Selection {
 }
 
 impl Selection {
+    pub fn showing_index(detail: &CommitDetail, selection: Option<&Self>) -> bool {
+        !detail.stash_index.is_empty() && (detail.files.is_empty()
+            || matches!(selection, Some(Self::CommitFile { hash, .. }) if detail.parents.get(1) == Some(hash)))
+    }
+
+    pub fn preview(detail: &CommitDetail, selection: Option<&Self>, staged: bool) -> Option<Self> {
+        let files = if staged { &detail.stash_index } else { &detail.files };
+        let preferred = selection.and_then(|sel| files.iter().find(|f| f.path == sel.path()));
+        preferred.or_else(|| files.first()).map(|file| Self::from_detail(detail, file, staged))
+    }
+
+    pub fn from_detail(detail: &CommitDetail, file: &ChangedFile, staged: bool) -> Self {
+        let (hash, parent) = if staged {
+            (detail.parents[1].clone(), detail.parents.first().cloned())
+        } else if file.status == '?' && detail.parents.len() > 2 {
+            (detail.parents[2].clone(), None)
+        } else {
+            (detail.hash.clone(), detail.parents.first().cloned())
+        };
+        Self::CommitFile { hash, parent, file: file.clone() }
+    }
+
     pub fn for_file(file: &FileStatus) -> Self {
         if file.kind == Kind::Conflict { Self::Conflict(file.path.clone()) }
         else if file.unstaged() { Self::Unstaged(file.path.clone()) }
@@ -173,6 +197,9 @@ pub enum Intent {
     PushTag(String),
     PushAllTags,
     DeleteRemoteTag(String),
+    NewStash(Vec<String>),
+    ApplyStash(Stash, bool),
+    DeleteStash(Stash),
     CustomIgnore(String),
     AddRemote,
     EditRemote(Remote),
@@ -211,6 +238,8 @@ pub enum Op {
     RenameBranch { old: String, new: String },
     Merge { rev: String, no_ff: bool },
     CreateTag { name: String, target: Option<String>, message: String, push: bool },
+    CreateStash(Draft),
+    ApplyStash { stash: Stash, restore_index: bool, remove: bool },
     Ignore(String),
     AddRemote { name: String, url: String },
     EditRemote { remote: Remote, url: String },
@@ -233,6 +262,7 @@ pub struct Repo {
     pub selected_commit: Option<String>,
     pub detail: Option<CommitDetail>,
     pub history_filter: String,
+    pub stash_filter: String,
     pub history_ref: Option<String>,
     refreshing: bool,
     refresh_again: bool,
@@ -258,6 +288,7 @@ impl Repo {
             selected_commit: None,
             detail: None,
             history_filter: String::new(),
+            stash_filter: String::new(),
             history_ref: None,
             refreshing: false,
             refresh_again: false,
@@ -628,6 +659,7 @@ impl MiniGitApp {
                         self.notify(message);
                         match after {
                             After::Refresh => {}
+                            After::StashApplied => self.apply(Intent::ShowView(View::Changes)),
                             After::Committed => {
                                 if let Some(repo) = &mut self.repo {
                                     repo.clear_commit_message();
@@ -654,10 +686,10 @@ impl MiniGitApp {
                         self.apply(Intent::DeleteBranch { name, force: true });
                     }
                     Err(e) => {
-                        let conflicts = e.hint().is_some_and(|h| h.contains("conflicts"));
+                        let conflicts = after == After::StashApplied || e.hint().is_some_and(|h| h.contains("conflicts"));
                         self.show_error(&format!("{label} failed"), e);
-                        if conflicts && let Some(repo) = &mut self.repo {
-                            repo.view = View::Changes;
+                        if conflicts {
+                            self.apply(Intent::ShowView(View::Changes));
                         }
                     }
                 }
@@ -682,19 +714,20 @@ impl MiniGitApp {
                     }
                 }
             }
-            Done::Commit { hash, result } => {
-                let Some(repo) = self.repo.as_mut().filter(|r| r.selected_commit.as_deref() == Some(&hash)) else {
+            Done::Commit { hash, result, stash } => {
+                let Some(repo) = self.repo.as_mut().filter(|r| {
+                    r.view != View::Changes && (r.view == View::Stashes) == stash && r.selected_commit.as_deref() == Some(&hash)
+                }) else {
                     return;
                 };
                 match result {
                     Ok(detail) => {
-                        let selected = repo.selection.as_ref().filter(|s| matches!(s, Selection::CommitFile { hash: h, .. } if h == &hash));
-                        let file = selected.and_then(|s| detail.files.iter().find(|f| f.path == s.path())).or_else(|| detail.files.first()).cloned();
-                        let parent = detail.parents.first().cloned();
+                        let staged = Selection::showing_index(&detail, repo.selection.as_ref());
+                        let next = Selection::preview(&detail, repo.selection.as_ref(), staged);
                         repo.detail = Some(detail);
-                        if let Some(file) = file { self.select(Selection::CommitFile { hash, parent, file }); }
+                        if let Some(sel) = next { self.select(sel); }
                     }
-                    Err(e) => self.show_error("Could not load commit", e),
+                    Err(e) => self.show_error(if stash { "Could not load stash" } else { "Could not load commit" }, e),
                 }
             }
             Done::Tool { result, resolve } => match result {
@@ -721,13 +754,15 @@ impl MiniGitApp {
     fn after_snapshot(&mut self) {
         let Some(repo) = &self.repo else { return };
         let Some(snap) = &repo.snap else { return };
-        if repo.view == View::History {
+        if repo.view != View::Changes {
             if snap.history_scope != repo.history_scope(self.settings.history_all) { return; }
-            let target = repo
-                .selected_commit
-                .clone()
-                .filter(|h| snap.log.iter().any(|c| c.hash == *h))
-                .or_else(|| snap.log.first().map(|c| c.hash.clone()));
+            let target = if repo.view == View::Stashes {
+                repo.selected_commit.clone().filter(|h| snap.stashes.iter().any(|s| &s.hash == h))
+                    .or_else(|| snap.stashes.first().map(|s| s.hash.clone()))
+            } else {
+                repo.selected_commit.clone().filter(|h| snap.log.iter().any(|c| &c.hash == h))
+                    .or_else(|| snap.log.first().map(|c| c.hash.clone()))
+            };
             match target {
                 Some(hash) => self.select_commit(hash),
                 None => {
@@ -825,14 +860,21 @@ impl MiniGitApp {
         if repo.selected_commit.as_deref() == Some(&hash) && repo.detail.is_some() {
             return;
         }
+        let stash = repo.view == View::Stashes;
+        let same = repo.selected_commit.as_ref() == Some(&hash);
+        repo.diff_generation += 1;
+        repo.diff_error = None;
         repo.selected_commit = Some(hash.clone());
         repo.detail = None;
         repo.diff = None;
-        if !matches!(&repo.selection, Some(Selection::CommitFile { hash: selected, .. }) if selected == &hash) {
+        if !same {
             repo.selection = None;
         }
         let (git, root) = (self.git.clone(), repo.root.clone());
-        self.worker.background(move || Done::Commit { result: repo::commit_detail(&git, &root, &hash), hash });
+        self.worker.background(move || Done::Commit {
+            result: if stash { stash::detail(&git, &root, &hash) } else { repo::commit_detail(&git, &root, &hash) },
+            hash, stash,
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1049,6 +1091,23 @@ impl MiniGitApp {
                 };
                 self.run("Push tags", After::Refresh, move |g, r| repo::push_all_tags(g, r, &remote));
             }
+            Intent::NewStash(paths) => {
+                let Some(snap) = snap else { return };
+                if !snap.can_stash() {
+                    self.notify_error("Stashing requires a commit, local changes and no operation or conflict in progress.");
+                    return;
+                }
+                let untracked = snap.files.iter().any(|f| f.kind == Kind::Untracked && (paths.is_empty() || paths.contains(&f.path)));
+                self.dialog = Some(Dialog::NewStash { draft: Draft { paths, untracked, ..Default::default() }, focus: true });
+            }
+            Intent::ApplyStash(stash, remove) => {
+                self.dialog = Some(Dialog::ApplyStash { stash, remove, restore_index: false });
+            }
+            Intent::DeleteStash(stash) => self.confirm(
+                "Delete stash?",
+                format!("{} · {}\n\nThis removes the saved changes without applying them. This cannot be undone in MiniGit.", stash.key, stash.message),
+                "Delete Stash", true, Intent::Confirmed(Box::new(Intent::DeleteStash(stash))),
+            ),
             Intent::CustomIgnore(pattern) => {
                 self.dialog = Some(Dialog::CustomIgnore { pattern, focus: true });
             }
@@ -1156,6 +1215,7 @@ impl MiniGitApp {
                     after: After::RemoveRepository(path),
                 });
             }
+            Intent::DeleteStash(stash) => self.run("Delete stash", After::Refresh, move |g, r| stash::delete(g, r, &stash)),
             Intent::Discard(file) => self.run("Discard", After::Refresh, move |g, r| repo::discard(g, r, &file)),
             Intent::EditLines(edit) => self.run("Discarding lines", After::Refresh, move |g, r| edit.apply(g, r)),
             Intent::AbortOp => {
@@ -1219,6 +1279,10 @@ impl MiniGitApp {
                     _ => After::Refresh,
                 };
                 self.run("Create tag", after, move |g, r| repo::create_tag(g, r, &name, target.as_deref(), &message));
+            }
+            Op::CreateStash(draft) => self.run("Create stash", After::Refresh, move |g, r| stash::create(g, r, &draft)),
+            Op::ApplyStash { stash, restore_index, remove } => {
+                self.run("Apply stash", After::StashApplied, move |g, r| stash::apply(g, r, &stash, restore_index, remove))
             }
             Op::Ignore(pattern) => {
                 self.run("Update .gitignore", After::Refresh, move |_, root| crate::git::ignore::append(root, &pattern))
@@ -1821,7 +1885,7 @@ impl MiniGitApp {
         };
         match repo.view {
             View::Changes => crate::ui::changes::ui(ui, repo, &mut self.settings.diff, &mut self.settings.files, tools, intents),
-            View::History => {
+            View::History | View::Stashes => {
                 crate::ui::history::ui(ui, repo, &mut self.settings, tools, intents)
             }
         }
@@ -2128,6 +2192,64 @@ mod tests {
     }
 
     #[test]
+    fn stash_preview_context_menu_and_apply_preserve_commit_draft() {
+        let mut app = overview();
+        let base = std::env::temp_dir().join(format!("minigit-stash-ui-{}", std::process::id()));
+        repo::init(&app.git, &base).unwrap();
+        let root = repo::discover(&app.git, &base).unwrap();
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+            app.git.cmd(&root).args(["config", key, value]).run().unwrap();
+        }
+        app.git.cmd(&root).args(["commit", "--allow-empty", "-m", "Base"]).run().unwrap();
+        std::fs::write(root.join("new.txt"), "saved").unwrap();
+        app.repo = Some(Repo::new(root.clone()));
+        app.repo.as_mut().unwrap().commit_subject = "Draft".into();
+        app.apply(Intent::Run(Op::CreateStash(Draft { message: "Saved work".into(), untracked: true, ..Default::default() })));
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().snap.is_some());
+        app.apply(Intent::ShowView(View::Stashes));
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().diff.is_some());
+        let repo = app.repo.as_ref().unwrap();
+        assert_eq!(repo.diff.as_ref().unwrap().path, "new.txt");
+        let entry = repo.snap.as_ref().unwrap().stashes[0].clone();
+        let ctx = app.ctx.clone();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.2;
+            let mut intents = Vec::new();
+            let input = egui::RawInput { events, time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1250.0, 720.0))),
+                ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| app.repo_ui(ui, &mut intents));
+            output.textures_delta.clear();
+            let labels = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (labels, intents)
+        };
+        let row = draw(vec![]).0.into_iter().find(|(t, _)| t == "Saved work").unwrap().1;
+        let click = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        for down in [true, false] {
+            assert!(draw(vec![egui::Event::PointerMoved(row), click(row, egui::PointerButton::Secondary, down)]).1.is_empty());
+        }
+        let menu = draw(vec![]).0;
+        let delete = menu.iter().rev().find(|(t, _)| t == "Delete Stash…").unwrap().1;
+        draw(vec![egui::Event::PointerMoved(delete), click(delete, egui::PointerButton::Primary, true)]);
+        let (_, mut intents) = draw(vec![click(delete, egui::PointerButton::Primary, false)]);
+        assert!(matches!(intents.as_slice(), [Intent::DeleteStash(s)] if s == &entry));
+        app.apply(intents.remove(0));
+        assert!(matches!(app.dialog.take(), Some(Dialog::Confirm { danger: true, .. })));
+        assert_eq!(stash::list(&app.git, &root).unwrap().len(), 1);
+        app.apply(Intent::Run(Op::ApplyStash { stash: entry, restore_index: false, remove: true }));
+        finish_commit_jobs(&mut app, |app| app.repo.as_ref().unwrap().view == View::Changes);
+        let repo = app.repo.as_ref().unwrap();
+        assert!(repo.snap.as_ref().unwrap().stashes.is_empty());
+        assert_eq!(repo.commit_subject, "Draft");
+        assert_eq!(std::fs::read(root.join("new.txt")).unwrap(), b"saved");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn window_titles_show_only_the_overview_or_repository_and_branch() {
         let mut app = overview();
         assert_eq!(app.window_title(), "Repositories");
@@ -2137,7 +2259,7 @@ mod tests {
         app.repo.as_mut().unwrap().snap = Some(Arc::new(Snapshot {
             head: crate::git::parse::Head { branch: Some("feature/search".into()), ..Default::default() },
             files: vec![], unchanged: vec![], branches: vec![], tags: vec![], remotes: vec![], log: vec![],
-            state: RepoState::Normal, history_scope: HistoryScope::Head, merge_msg: None,
+            state: RepoState::Normal, stashes: vec![], history_scope: HistoryScope::Head, merge_msg: None,
         }));
         assert_eq!(app.window_title(), "notes — feature/search");
     }

@@ -17,6 +17,8 @@ use crate::tools::Tool;
 use crate::update::State as UpdateState;
 
 pub enum Dialog {
+    NewStash { draft: crate::git::stash::Draft, focus: bool },
+    ApplyStash { stash: crate::git::stash::Stash, remove: bool, restore_index: bool },
     Clone { url: String, parent: String, name: String, name_edited: bool, focus: bool },
     NewBranch { name: String, start: String, checkout: bool, focus: bool },
     RenameBranch { old: String, name: String, focus: bool },
@@ -285,6 +287,66 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
                     if secondary_button(ui, "Cancel").clicked() {
                         result = DialogResult::Close;
                     }
+                });
+            }
+            Dialog::NewStash { draft, focus } => {
+                dialog_title(ui, "Stash Changes");
+                let Some(snap) = snap else { return };
+                let includes = |path: &String| draft.paths.is_empty() || draft.paths.contains(path);
+                let files: Vec<_> = snap.files.iter().filter(|f| includes(&f.path)).collect();
+                let untracked = files.iter().filter(|f| f.kind == crate::git::parse::Kind::Untracked).count();
+                let other_staged = snap.files.iter().any(|f| f.staged() && !includes(&f.path));
+                if draft.paths.is_empty() {
+                    ui.label(format!("All changes on {}", snap.current_branch().unwrap_or("detached HEAD")));
+                } else {
+                    egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                        for file in &files { ui.monospace(&file.path); }
+                    });
+                }
+                ui.add_space(8.0);
+                field_label(ui, "Message (optional)");
+                text_field(ui, &mut draft.message, "What are you working on?", focus);
+                ui.add_space(8.0);
+                if untracked > 0 {
+                    ui.checkbox(&mut draft.untracked, format!("Include untracked files ({untracked})"));
+                }
+                if files.iter().any(|f| f.staged()) {
+                    ui.checkbox(&mut draft.keep_index, "Keep staged changes in the working tree");
+                    if draft.keep_index { hint(ui, "Staged changes are saved in the stash and also left staged."); }
+                }
+                let count = files.len() - if draft.untracked { 0 } else { untracked };
+                let ok = snap.can_stash() && count > 0 && !other_staged;
+                if other_staged {
+                    problem(ui, Some("Git would also save other staged files. Unstage those files first or stash all changes."), true);
+                } else {
+                    hint(ui, &format!("{count} file{} to save locally. Ignored files stay in place.", if count == 1 { "" } else { "s" }));
+                }
+                dialog_footer(ui, |ui| {
+                    if primary_button(ui, "Create Stash", ok).clicked() || (ok && enter(ui)) {
+                        result = DialogResult::Submit(Intent::Run(Op::CreateStash(draft.clone())));
+                    }
+                    if secondary_button(ui, "Cancel").clicked() { result = DialogResult::Close; }
+                });
+            }
+            Dialog::ApplyStash { stash, remove, restore_index } => {
+                let Some(snap) = snap else { return };
+                dialog_title(ui, if *remove { "Apply & Delete Stash" } else { "Apply Stash" });
+                ui.label(RichText::new(format!("{} · {}", stash.key, stash.message)).strong());
+                ui.add_space(8.0);
+                ui.label(format!("Apply to {}{}", snap.current_branch().unwrap_or("detached HEAD"),
+                    if snap.files.is_empty() { "." } else { " alongside existing local changes." }));
+                ui.checkbox(restore_index, "Restore which changes were staged");
+                hint(ui, if *remove { "Delete only after a successful apply. Conflicts keep the stash." }
+                    else { "Keep the stash for reuse." });
+                let ok = snap.can_apply_stash() && snap.stashes.contains(stash);
+                problem(ui, Some("The stash list or repository state changed. Refresh and try again."), !ok);
+                dialog_footer(ui, |ui| {
+                    if primary_button(ui, if *remove { "Apply & Delete" } else { "Apply" }, ok).clicked() {
+                        result = DialogResult::Submit(Intent::Run(Op::ApplyStash {
+                            stash: stash.clone(), restore_index: *restore_index, remove: *remove,
+                        }));
+                    }
+                    if secondary_button(ui, "Cancel").clicked() { result = DialogResult::Close; }
                 });
             }
             Dialog::CustomIgnore { pattern, focus } => {

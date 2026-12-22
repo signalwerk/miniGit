@@ -18,6 +18,7 @@ view.
   - Commit with a required **Subject** and optional multiline **Description**, or
     **Stage All & Commit** when nothing is staged.
     **Amend last commit** rewrites the previous one.
+- **Stashes** save unfinished work locally. Search, preview and restore saved changes.
 - **Diff view**
   - Unified or side-by-side, with tree-sitter syntax colours and word-level emphasis.
   - Select lines to stage or discard part of a file.
@@ -187,6 +188,28 @@ changes; select one to read its full contents. Ignored files stay hidden. Both
 choices are saved in preferences. The tree toggle is also available for a commit's
 changed files in History.
 
+## Stashes
+
+Choose **Stashes → Stash Changes…** or right-click **Changes** in the sidebar.
+Enter an optional message and choose whether to include untracked files or leave
+staged changes in place. Ignored files stay on disk.
+
+To save just part of your work, right-click a file, folder or multi-selection in
+Changes. If other files are staged, unstage them first. Git saves the entire
+index even when you specify paths.
+
+Open **Stashes** to search by message, branch or hash. Select a stash to inspect
+the saved working tree and any staged changes. Right-click a stash or use the
+buttons above its preview.
+
+- **Apply…** restores the changes on your current branch and keeps the stash.
+- **Apply & Delete…** deletes the stash only after a successful apply.
+- **Delete Stash…** asks for confirmation before removing the stash without applying it.
+
+Enable **Restore which changes were staged** to restore the saved staging state.
+If applying causes conflicts, the stash stays available. Review the files in
+**Changes** before retrying because some changes may already have applied.
+
 ## Browse history
 
 Branch and tag names containing `/` appear in collapsible sidebar folders, including
@@ -285,7 +308,7 @@ To change a repository address, right-click its entry under **Remotes** and choo
 ## Scope
 
 MiniGit is for everyday Git work, not every Git feature. Interactive rebase,
-stashes, submodules and blame are not included for now.
+submodules and blame are not included for now.
 
 ## Contributing
 

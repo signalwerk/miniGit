@@ -107,6 +107,7 @@ fn repository_menu(ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
     if ui.add_enabled(!snap.head.unborn(), egui::Button::new("New Tag…")).clicked() {
         intents.push(Intent::NewTag { target: None });
     }
+    super::stashes::create_button(ui, snap, intents);
     if ui.button("Add Remote…").clicked() {
         intents.push(Intent::AddRemote);
     }
@@ -147,6 +148,7 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
             intents.push(Intent::Refresh);
         }
         ui.separator();
+        super::stashes::create_button(ui, snap, intents);
         let resolved = snap.conflicts().next().is_none();
         if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::unstaged), egui::Button::new("Stage All")).clicked() {
             intents.push(Intent::StageAll);
@@ -154,6 +156,21 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
         if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::staged), egui::Button::new("Unstage All")).clicked() {
             intents.push(Intent::UnstageAll);
         }
+    });
+    let stashes = nav(ui, "Stashes", Some(snap.stashes.len()), view == View::Stashes)
+        .on_hover_text("Save and restore local work");
+    if stashes.clicked() { intents.push(Intent::ShowView(View::Stashes)); }
+    stashes.context_menu(|ui| {
+        if ui.button("Show Stashes").clicked() { intents.push(Intent::ShowView(View::Stashes)); }
+        super::stashes::create_button(ui, snap, intents);
+        if let Some(latest) = snap.stashes.first() {
+            ui.separator();
+            ui.menu_button("Latest Stash", |ui| {
+                ui.label(&latest.message);
+                super::stashes::actions(ui, snap, latest, intents);
+            });
+        }
+        if ui.button("Refresh").clicked() { intents.push(Intent::Refresh); }
     });
     ui.add_space(10.0);
 
@@ -517,7 +534,7 @@ mod tests {
             branches: vec![branch("main", true), branch("feature", false), branch("origin/feature", false)],
             tags: vec![crate::git::parse::Tag { name: "v1".into(), oid: "abc".into(), subject: String::new(), annotated: false }],
             remotes: Vec::new(), state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (name, reference, occurrence) in [("feature", "refs/heads/feature", 0), ("feature", "refs/remotes/origin/feature", 1), ("v1", "refs/tags/v1", 0)] {
             let ctx = egui::Context::default();
@@ -552,11 +569,11 @@ mod tests {
             branches: vec![branch("main", true), branch("feature/api/login", false), branch("feature/web/login", false)],
             tags: Vec::new(), remotes: vec![crate::git::parse::Remote { name: "upstream".into(), url: "../old repo".into() }],
             state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (target, item) in [
             ("login", "Show History"), ("web", "Collapse"), ("Branches", "New Branch…"),
-            ("Changes", "Show Changes"), ("upstream", "Edit Remote URL…"), ("", "Add Remote…"),
+            ("Changes", "Show Changes"), ("Stashes", "Show Stashes"), ("upstream", "Edit Remote URL…"), ("", "Add Remote…"),
         ] {
             let ctx = egui::Context::default();
             let mut time = 0.0;
@@ -597,6 +614,7 @@ mod tests {
                 "web" => assert_eq!(draw(vec![]).0.iter().filter(|(text, _)| text == "login").count(), 1),
                 "Branches" => assert!(matches!(intents.as_slice(), [Intent::NewBranch { start: None }])),
                 "Changes" => assert!(matches!(intents.as_slice(), [Intent::ShowView(View::Changes)])),
+                "Stashes" => assert!(matches!(intents.as_slice(), [Intent::ShowView(View::Stashes)])),
                 "upstream" => assert!(matches!(intents.as_slice(), [Intent::EditRemote(r)] if r == &snap.remotes[0])),
                 _ => assert!(matches!(intents.as_slice(), [Intent::AddRemote])),
             }
@@ -611,7 +629,7 @@ mod tests {
                 branch("origin/feature/api/login", false)],
             tags: vec![crate::git::parse::Tag { name: "release/2026/v1".into(), oid: "abc".into(), subject: String::new(), annotated: false }],
             remotes: Vec::new(), state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (leaf, occurrence, reference) in [
             ("login", 0, "refs/heads/feature/api/login"),

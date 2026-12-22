@@ -5,6 +5,7 @@ pub mod diff_view;
 pub mod history;
 pub mod files;
 pub mod sidebar;
+mod stashes;
 pub mod shortcut_editor;
 pub mod welcome;
 

@@ -27,7 +27,7 @@ User docs are in `README.md`; the landing page is in `site/`.
   and `MINIGIT_ASKPASS_SOCKET`. `main` checks that variable first and runs as the
   askpass client (prints the answer, exit 0; exit 1 on cancel or no app).
   Remembered answers live in memory for the session only and are dropped on an auth error.
-- **Scope:** everyday Git. No interactive rebase, stash, submodules or blame for now.
+- **Scope:** everyday Git. No interactive rebase, submodules or blame for now.
 - **Contributions:** no code PRs, only prompt contributions in issues, which the
   maintainer runs. The README states the project is created with LLM assistance.
 - **Platforms:** macOS (universal, self-updating) and Linux x86_64 (tar.gz built on
@@ -130,6 +130,12 @@ scripts/capture-linux.sh out.png 1280 800 -- REPO # headless Linux capture (Xvfb
 - **Ignore:** Changes presets escape literal paths in `git/ignore.rs`. Only custom
   patterns accept raw globs. Append to the root `.gitignore` on the serial worker
   without following symlinks, staging rules or untracking files.
+- **Stashes:** `git/stash.rs` locks mutations across MiniGit workers in the common
+  Git dir. Apply by hash and verify the numbered selector again before dropping.
+  Use per-path `:(literal)` (global literal mode breaks untracked cleanup). Scoped
+  stashes include the whole index, so guard against unrelated staged files.
+  Stashes share History’s detail UI. Compare the worktree and index (second
+  parent) with the first parent. Untracked files come from the third parent.
 - **History navigation:** click local/remote branches or tags to browse their scoped
   history without checkout; no History sidebar row. `Repo.history_ref` stores a fully
   qualified ref (branch/tag names can collide). Snapshots carry `HistoryScope`; stale

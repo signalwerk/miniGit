@@ -10,6 +10,7 @@ pub mod ignore;
 pub mod lines;
 pub mod parse;
 pub mod repo;
+pub mod stash;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
