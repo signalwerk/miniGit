@@ -190,7 +190,7 @@ impl Windows {
             quitting: false,
         };
         for id in children {
-            windows.add(ctx, Some(&id));
+            windows.add(ctx, Some(&id), None);
         }
         windows
     }
@@ -210,7 +210,7 @@ impl Windows {
         }
     }
 
-    fn add(&mut self, ctx: &Context, restore: Option<&str>) {
+    fn add(&mut self, ctx: &Context, restore: Option<&str>, submodule: Option<PathBuf>) {
         let mut source = self.active().window.lock().unwrap();
         if restore.is_none() {
             source.save_settings();
@@ -250,7 +250,13 @@ impl Windows {
             .zip(source.geometry.scale)
             .map(|(position, scale)| position / scale + egui::Vec2::splat(24.0));
         drop(source);
-        let app = MiniGitApp::new(ctx, None, true, session, fallback, projects, updater);
+        let mut app = MiniGitApp::new(ctx, None, true, session, fallback, projects, updater);
+        if let Some(path) = submodule {
+            // Keep the child window's session without adding it to the saved repository list.
+            app.repo = Some(super::Repo::new(path));
+            app.refresh();
+            app.checkpoint_session();
+        }
         let mut view = View::new(ctx, id, app, geometry);
         if restore.is_some() {
             view.builder = view.builder.with_active(false);
@@ -287,7 +293,7 @@ impl Windows {
     fn actions(&mut self, ctx: &Context, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::NewWindow => self.add(ctx, None),
+                Action::NewWindow => self.add(ctx, None, None),
                 Action::CloseWindow => ctx.send_viewport_cmd_to(self.active().id, ViewportCommand::Close),
                 Action::Quit => return self.quit(ctx),
                 Action::Reopen => {
@@ -304,6 +310,18 @@ impl Windows {
     }
 
     fn open_paths(&mut self, ctx: &Context) {
+        let children: Vec<_> = self.views.iter().filter_map(|v| v.window.lock().unwrap().app.child_window.take()).collect();
+        for path in children {
+            if let Some(view) = self.views.iter().find(|v| {
+                let w = v.window.lock().unwrap();
+                !w.closed && w.app.repo.as_ref().is_some_and(|r| r.root == path)
+            }) {
+                ctx.send_viewport_cmd_to(view.id, ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(view.id, ViewportCommand::Focus);
+                continue;
+            }
+            self.add(ctx, None, Some(path));
+        }
         for path in platform::take_opened() {
             let view = self.active();
             view.window.lock().unwrap().app.open(path);
@@ -498,6 +516,41 @@ mod tests {
             session_poll: Instant::now(),
             quitting: false,
         }
+    }
+
+    #[test]
+    fn opening_a_submodule_preserves_the_parent_and_reuses_the_child_window() {
+        let ctx = Context::default();
+        let mut windows = overview(&ctx);
+        let root = std::env::temp_dir().join(format!("minigit-child-window-{}", std::process::id()));
+        let child = root.join("child");
+        {
+            let mut parent = windows.active().window.lock().unwrap();
+            crate::git::repo::init(&parent.app.git, &child).unwrap();
+            let mut repo = super::super::Repo::new(root.clone());
+            repo.commit_subject = "Parent draft".into();
+            parent.app.repo = Some(repo);
+            parent.app.child_window = Some(child.clone());
+        }
+        windows.open_paths(&ctx);
+        assert_eq!(windows.views.len(), 2);
+        let id = windows.active;
+        {
+            let mut window = windows.active().window.lock().unwrap();
+            assert_eq!(window.app.repo.as_ref().unwrap().root, child);
+            window.app.repo.as_mut().unwrap().commit_subject = "Child draft".into();
+        }
+        windows.focus(ViewportId::ROOT);
+        windows.active().window.lock().unwrap().app.child_window = Some(child);
+        let out = ctx.run_logic(&egui::RawInput::default(), |ctx| windows.open_paths(ctx));
+        assert!(out.viewport_commands[&id].contains(&ViewportCommand::Focus));
+        assert_eq!(windows.views.len(), 2);
+        for (v, subject) in windows.views.iter().zip(["Parent draft", "Child draft"]) {
+            let mut window = v.window.lock().unwrap();
+            assert_eq!(window.app.repo.as_ref().unwrap().commit_subject, subject);
+            if v.id == id { super::super::tests::finish_commit_jobs(&mut window.app, |_| true); }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

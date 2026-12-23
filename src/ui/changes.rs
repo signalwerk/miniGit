@@ -63,6 +63,17 @@ pub fn ui(
             });
             return;
         };
+        if let Some(module) = snap.submodules.iter().find(|m| m.path == sel.path()) {
+            super::submodules::preview(ui, &snap, module, intents);
+            return;
+        }
+        if let Some(file) = repo.file(sel.path()) && file.sub.is_some() {
+            ui.label(format!("Removed submodule · {}", file.path));
+            if file.staged() && ui.button("Unstage Removal").clicked() {
+                intents.push(Intent::Unstage(vec![file.path.clone()]));
+            }
+            return;
+        }
         match &mut repo.diff {
             Some(view) => {
                 let file = snap.files.iter().find(|f| f.path == sel.path());
@@ -183,7 +194,10 @@ fn diff_actions(ui: &mut Ui, sel: &Selection, file: Option<FileStatus>, selected
 fn visible_files(snap: &crate::git::repo::Snapshot, show_unchanged: bool) -> Vec<FileStatus> {
     let mut files = snap.files.clone();
     if show_unchanged {
-        files.extend(snap.unchanged.iter().map(|path| FileStatus { path: path.clone(), orig: None, x: '.', y: '.', kind: Kind::Tracked }));
+        files.extend(snap.unchanged.iter().map(|path| FileStatus {
+            path: path.clone(), orig: None, x: '.', y: '.', kind: Kind::Tracked,
+            sub: snap.submodules.iter().any(|m| &m.path == path).then(Default::default),
+        }));
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files
@@ -290,14 +304,14 @@ fn file_tree(
 
 /// Mixed checkboxes stage the remaining changes. Fully checked ones unstage.
 fn staging_state(files: &[&FileStatus], all: bool) -> (bool, bool, Option<Intent>) {
-    let eligible: Vec<_> = files.iter().filter(|f| f.kind != Kind::Conflict && (f.staged() || f.unstaged())).collect();
+    let eligible: Vec<_> = files.iter().filter(|f| f.kind != Kind::Conflict && (f.staged() || f.stageable())).collect();
     if eligible.is_empty() {
         return (false, false, None);
     }
-    let fully_staged = eligible.iter().all(|f| f.staged() && !f.unstaged());
+    let fully_staged = eligible.iter().all(|f| f.staged() && !f.stageable());
     let partial = !fully_staged && eligible.iter().any(|f| f.staged());
     let paths =
-        if fully_staged { unstage_paths(files) } else { eligible.iter().filter(|f| f.unstaged()).map(|f| f.path.clone()).collect() };
+        if fully_staged { unstage_paths(files) } else { eligible.iter().filter(|f| f.stageable()).map(|f| f.path.clone()).collect() };
     let action = if all && files.iter().all(|f| f.kind != Kind::Conflict) {
         if fully_staged { Intent::UnstageAll } else { Intent::StageAll }
     } else if fully_staged {
@@ -423,6 +437,9 @@ fn file_entry(
         f.unstaged().then(|| Selection::Unstaged(f.path.clone())),
         intents,
     );
+    if f.sub.is_some() {
+        child.label(RichText::new("Submodule").size(11.0).color(pal.accent));
+    }
     let path = if tree { super::split_path(&f.path).0 } else { &f.path };
     let name = match &f.orig {
         Some(orig) => format!("{path} ← {}", super::split_path(orig).0),
@@ -436,7 +453,9 @@ fn file_entry(
     }
     let control_clicked = stage.clicked() || staged.clicked() || unstaged.clicked();
     if response.double_clicked() && !control_clicked {
-        if f.kind == Kind::Conflict && tools.merge {
+        if f.sub.is_some() {
+            intents.push(Intent::OpenSubmodule(f.path.clone()));
+        } else if f.kind == Kind::Conflict && tools.merge {
             intents.push(Intent::MergeTool(f.clone()));
         } else if f.unstaged() {
             intents.push(Intent::Stage(vec![f.path.clone()]));
@@ -445,6 +464,19 @@ fn file_entry(
         }
     }
     response.context_menu(|ui| {
+        if f.sub.is_some() {
+            if f.x != 'D' && ui.button("Open Submodule").clicked() {
+                intents.push(Intent::OpenSubmodule(f.path.clone()));
+            }
+            if f.stageable() && ui.button("Stage Submodule").clicked() {
+                intents.push(Intent::Stage(vec![f.path.clone()]));
+            }
+            if f.staged() && ui.button("Unstage").clicked() {
+                intents.push(Intent::Unstage(unstage_paths(&[f])));
+            }
+            if ui.button("Copy Path").clicked() { intents.push(Intent::Copy(f.path.clone())); }
+            return;
+        }
         if f.kind == Kind::Conflict {
             if ui.add_enabled(tools.merge, egui::Button::new("Open in Merge Tool")).clicked() {
                 intents.push(Intent::MergeTool(f.clone()));
@@ -499,7 +531,7 @@ fn file_entry(
 fn stash_paths_button(ui: &mut Ui, files: &[&FileStatus], selected: bool, group: &[&FileStatus], intents: &mut Vec<Intent>) {
     let multi = selected && !group.is_empty();
     let files = if multi { group } else { files };
-    let changed: Vec<_> = files.iter().copied().filter(|f| f.staged() || f.unstaged()).collect();
+    let changed: Vec<_> = files.iter().copied().filter(|f| f.sub.is_none() && (f.staged() || f.unstaged())).collect();
     if !changed.is_empty() && ui.button(if multi { "Stash Selected Changes…" } else { "Stash Changes…" }).clicked() {
         let mut paths = unstage_paths(&changed);
         paths.extend(changed.iter().filter(|f| !f.staged()).map(|f| f.path.clone()));
@@ -538,7 +570,7 @@ fn ignore_menu(ui: &mut Ui, path: &str, folder: bool, intents: &mut Vec<Intent>)
 fn commit_box(ui: &mut Ui, repo: &mut Repo, snap: &crate::git::repo::Snapshot, intents: &mut Vec<Intent>) {
     let pal = crate::theme::palette(ui.ctx());
     let staged = snap.files.iter().filter(|f| f.staged()).count();
-    let unstaged = snap.files.iter().filter(|f| f.unstaged()).count();
+    let unstaged = snap.files.iter().filter(|f| f.stageable()).count();
     let conflicts = snap.conflicts().count();
     super::field_label(ui, "Subject");
     ui.add(
@@ -615,7 +647,7 @@ mod tests {
     use egui::{Key, Modifiers};
 
     fn file(path: &str, x: char, y: char, kind: Kind) -> FileStatus {
-        FileStatus { path: path.into(), orig: None, x, y, kind }
+        FileStatus { path: path.into(), orig: None, x, y, kind, sub: None }
     }
 
     struct ListHarness {
@@ -1046,7 +1078,7 @@ mod tests {
             remotes: Vec::new(),
             state: RepoState::Normal,
             log: Vec::new(),
-            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head,
+            submodules: vec![], stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head,
             merge_msg: None,
         };
         let files = visible_files(&snapshot, true);

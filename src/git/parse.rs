@@ -25,6 +25,27 @@ pub enum Kind {
     Conflict,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubStatus {
+    pub commit_changed: bool,
+    pub modified: bool,
+    pub untracked: bool,
+    pub previous: Option<String>,
+}
+
+impl SubStatus {
+    fn parse(fields: &[&str]) -> Option<Self> {
+        let flags = fields[2].as_bytes();
+        if !fields[2].starts_with('S') && fields[3] != "160000" { return None; }
+        Some(Self {
+            commit_changed: flags.get(1) == Some(&b'C'),
+            modified: flags.get(2) == Some(&b'M'),
+            untracked: flags.get(3) == Some(&b'U'),
+            previous: (fields[3] == "160000" && fields[0] != "u").then(|| fields[6].to_owned()),
+        })
+    }
+}
+
 /// One entry of `git status`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileStatus {
@@ -36,6 +57,7 @@ pub struct FileStatus {
     /// Work tree status (`Y`), `.` when unchanged.
     pub y: char,
     pub kind: Kind,
+    pub sub: Option<SubStatus>,
 }
 
 impl FileStatus {
@@ -45,6 +67,10 @@ impl FileStatus {
 
     pub fn unstaged(&self) -> bool {
         self.kind == Kind::Untracked || (self.kind == Kind::Tracked && self.y != '.')
+    }
+
+    pub fn stageable(&self) -> bool {
+        self.unstaged() && self.sub.as_ref().is_none_or(|s| s.commit_changed || self.y == 'D')
     }
 
     /// Status letter for the staged side.
@@ -116,7 +142,7 @@ pub fn status(raw: &[u8]) -> (Head, Vec<FileStatus>) {
                 let f = fields(entry, 9);
                 if f.len() == 9 {
                     let (x, y) = xy(f[1]);
-                    files.push(FileStatus { path: f[8].to_owned(), orig: None, x, y, kind: Kind::Tracked });
+                    files.push(FileStatus { sub: SubStatus::parse(&f), path: f[8].to_owned(), orig: None, x, y, kind: Kind::Tracked });
                 }
             }
             b'2' => {
@@ -124,14 +150,14 @@ pub fn status(raw: &[u8]) -> (Head, Vec<FileStatus>) {
                 let orig = parts.next().map(str::to_owned);
                 if f.len() == 10 {
                     let (x, y) = xy(f[1]);
-                    files.push(FileStatus { path: f[9].to_owned(), orig, x, y, kind: Kind::Tracked });
+                    files.push(FileStatus { sub: SubStatus::parse(&f), path: f[9].to_owned(), orig, x, y, kind: Kind::Tracked });
                 }
             }
             b'u' => {
                 let f = fields(entry, 11);
                 if f.len() == 11 {
                     let (x, y) = xy(f[1]);
-                    files.push(FileStatus { path: f[10].to_owned(), orig: None, x, y, kind: Kind::Conflict });
+                    files.push(FileStatus { sub: SubStatus::parse(&f), path: f[10].to_owned(), orig: None, x, y, kind: Kind::Conflict });
                 }
             }
             b'?' => files.push(FileStatus {
@@ -140,6 +166,7 @@ pub fn status(raw: &[u8]) -> (Head, Vec<FileStatus>) {
                 x: '?',
                 y: '?',
                 kind: Kind::Untracked,
+                sub: None,
             }),
             _ => {}
         }

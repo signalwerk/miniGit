@@ -196,6 +196,7 @@ mod tests {
 
     fn edit(path: &str, old: Option<&str>, new: Option<&str>, action: Action, picks: &[(usize, bool, bool)]) -> Edit {
         let file = FileStatus {
+            sub: None,
             path: path.into(),
             orig: None,
             x: '.',

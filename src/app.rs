@@ -10,6 +10,7 @@ use egui::{Align, Key, Layout, Margin, RichText, Stroke, Ui, ViewportCommand};
 
 use crate::askpass::{AskPass, Prompt, PromptKind};
 use crate::git::lines;
+use crate::git::submodule::{self, Submodule};
 use crate::git::stash::{self, Draft, Stash};
 use crate::git::parse::{Branch, ChangedFile, FileStatus, Kind, Remote};
 use crate::git::repo::{self, CommitDetail, HistoryScope, PullMode, PushOptions, RepoState, Resolution, Snapshot, Source};
@@ -197,6 +198,10 @@ pub enum Intent {
     PushTag(String),
     PushAllTags,
     DeleteRemoteTag(String),
+    EditSubmodule(Option<Submodule>),
+    OpenSubmodule(String),
+    UpdateSubmodule(Submodule, bool),
+    RemoveSubmodule(Submodule),
     NewStash(Vec<String>),
     ApplyStash(Stash, bool),
     DeleteStash(Stash),
@@ -238,6 +243,7 @@ pub enum Op {
     RenameBranch { old: String, new: String },
     Merge { rev: String, no_ff: bool },
     CreateTag { name: String, target: Option<String>, message: String, push: bool },
+    SaveSubmodule { old: Option<Submodule>, path: String, url: String, branch: String },
     CreateStash(Draft),
     ApplyStash { stash: Stash, restore_index: bool, remove: bool },
     Ignore(String),
@@ -385,6 +391,7 @@ pub struct MiniGitApp {
     manual_check: bool,
     restart: Option<PathBuf>,
     status: Option<(String, bool)>,
+    child_window: Option<PathBuf>,
     picker: Option<Picker>,
     focused: bool,
     git_missing: Option<String>,
@@ -444,7 +451,7 @@ impl MiniGitApp {
             manual_check: false,
             restart: None,
             status: None,
-            picker: None,
+            child_window: None, picker: None,
             focused: true,
             git_missing,
             title: String::new(),
@@ -574,6 +581,17 @@ impl MiniGitApp {
         }
     }
 
+    fn open_child(&mut self, path: &str) {
+        let Some(repo) = &self.repo else { return };
+        match submodule::open_root(&self.git, &repo.root, path) {
+            Ok(dir) => {
+                self.child_window = Some(dir);
+                self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Err(e) => self.show_error("Could not open submodule", e),
+        }
+    }
+
     fn close_repo(&mut self) {
         self.repo = None;
         self.settings.last_repo = None;
@@ -660,6 +678,9 @@ impl MiniGitApp {
                         match after {
                             After::Refresh => {}
                             After::StashApplied => self.apply(Intent::ShowView(View::Changes)),
+                            After::OpenSubmodule { parent, path } => {
+                                if self.repo.as_ref().is_some_and(|r| r.root == parent) { self.open_child(&path); }
+                            }
                             After::Committed => {
                                 if let Some(repo) = &mut self.repo {
                                     repo.clear_commit_message();
@@ -804,6 +825,16 @@ impl MiniGitApp {
     fn select(&mut self, sel: Selection) {
         let Some(repo) = &mut self.repo else { return };
         let Some(snap) = &repo.snap else { return };
+        if !matches!(sel, Selection::CommitFile { .. })
+            && (snap.submodules.iter().any(|m| m.path == sel.path()) || repo.file(sel.path()).is_some_and(|f| f.sub.is_some()))
+        {
+            repo.selection = Some(sel);
+            repo.file_selection_cleared = false;
+            repo.diff_generation += 1;
+            repo.diff = None;
+            repo.diff_error = None;
+            return;
+        }
         let (old, new) = match &sel {
             Selection::Unchanged(path) => (Source::Worktree(path.clone()), Source::Worktree(path.clone())),
             Selection::Unstaged(path) => {
@@ -1091,6 +1122,29 @@ impl MiniGitApp {
                 };
                 self.run("Push tags", After::Refresh, move |g, r| repo::push_all_tags(g, r, &remote));
             }
+            Intent::EditSubmodule(old) => {
+                let m = old.clone().unwrap_or_default();
+                self.dialog = Some(Dialog::Submodule { old, path: m.path, url: m.url, branch: m.branch, focus: true, reveal: false });
+            }
+            Intent::OpenSubmodule(path) => {
+                let Some(module) = snap.as_ref().and_then(|s| s.submodules.iter().find(|m| m.path == path)) else { return };
+                if module.checkout.is_none() {
+                    self.apply(Intent::UpdateSubmodule(module.clone(), false));
+                } else {
+                    self.open_child(&path);
+                }
+            }
+            Intent::UpdateSubmodule(module, remote) => {
+                let target = if remote { "the latest remote branch commit" } else { "the commit recorded in the parent index" };
+                self.confirm("Update submodule?", format!("Check out {target} in {}? Git may fetch from {} and detach HEAD.", module.path, crate::git::redact(&module.url)),
+                    if module.checkout.is_some() { "Update" } else { "Initialize" }, false,
+                    Intent::Confirmed(Box::new(Intent::UpdateSubmodule(module, remote))));
+            }
+            Intent::RemoveSubmodule(module) => self.confirm(
+                "Remove submodule?",
+                format!("Remove {} from disk and stage its removal from this repository and .gitmodules? The remote repository stays intact.", module.path),
+                "Remove Submodule", true, Intent::Confirmed(Box::new(Intent::RemoveSubmodule(module))),
+            ),
             Intent::NewStash(paths) => {
                 let Some(snap) = snap else { return };
                 if !snap.can_stash() {
@@ -1215,6 +1269,14 @@ impl MiniGitApp {
                     after: After::RemoveRepository(path),
                 });
             }
+            Intent::RemoveSubmodule(module) => self.run("Remove submodule", After::Refresh, move |g, r| submodule::remove(g, r, &module)),
+            Intent::UpdateSubmodule(module, remote) => {
+                let Some(repo) = &self.repo else { return };
+                let after = if module.checkout.is_none() {
+                    After::OpenSubmodule { parent: repo.root.clone(), path: module.path.clone() }
+                } else { After::Refresh };
+                self.run("Update submodule", after, move |g, r| submodule::update(g, r, &module, remote));
+            }
             Intent::DeleteStash(stash) => self.run("Delete stash", After::Refresh, move |g, r| stash::delete(g, r, &stash)),
             Intent::Discard(file) => self.run("Discard", After::Refresh, move |g, r| repo::discard(g, r, &file)),
             Intent::EditLines(edit) => self.run("Discarding lines", After::Refresh, move |g, r| edit.apply(g, r)),
@@ -1279,6 +1341,10 @@ impl MiniGitApp {
                     _ => After::Refresh,
                 };
                 self.run("Create tag", after, move |g, r| repo::create_tag(g, r, &name, target.as_deref(), &message));
+            }
+            Op::SaveSubmodule { old, path, url, branch } => {
+                let label = if old.is_some() { "Edit submodule" } else { "Add submodule" };
+                self.run(label, After::Refresh, move |g, r| submodule::save(g, r, old.as_ref(), &path, &url, &branch))
             }
             Op::CreateStash(draft) => self.run("Create stash", After::Refresh, move |g, r| stash::create(g, r, &draft)),
             Op::ApplyStash { stash, restore_index, remove } => {
@@ -1563,7 +1629,7 @@ impl MiniGitApp {
                 Command::Menu(action) => out.push(action),
                 Command::Commit if self.repo.as_ref().is_some_and(|r| r.view == View::Changes) => {
                     let stage_all = self.repo.as_ref().and_then(|r| r.snap.as_ref())
-                        .is_some_and(|s| !s.files.iter().any(FileStatus::staged));
+                        .is_some_and(|s| !s.files.iter().any(FileStatus::staged) && s.files.iter().any(FileStatus::stageable));
                     self.apply(Intent::Commit { stage_all });
                 }
                 _ => {}
@@ -2177,11 +2243,11 @@ mod tests {
             worker: Worker::new(ctx.clone()), askpass: None, repo: None, dialog: None,
             prompt: None, prefs: None, about_open: false,
             updater: Updater::new(), manual_check: false, restart: None, status: None,
-            picker: None, focused: true, git_missing: None, title: String::new(), ctx,
+            child_window: None, picker: None, focused: true, git_missing: None, title: String::new(), ctx,
         }
     }
 
-    fn finish_commit_jobs(app: &mut MiniGitApp, done: impl Fn(&MiniGitApp) -> bool) {
+    pub(super) fn finish_commit_jobs(app: &mut MiniGitApp, done: impl Fn(&MiniGitApp) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             for result in app.worker.poll() { app.handle_done(result); }
@@ -2259,7 +2325,7 @@ mod tests {
         app.repo.as_mut().unwrap().snap = Some(Arc::new(Snapshot {
             head: crate::git::parse::Head { branch: Some("feature/search".into()), ..Default::default() },
             files: vec![], unchanged: vec![], branches: vec![], tags: vec![], remotes: vec![], log: vec![],
-            state: RepoState::Normal, stashes: vec![], history_scope: HistoryScope::Head, merge_msg: None,
+            state: RepoState::Normal, submodules: vec![], stashes: vec![], history_scope: HistoryScope::Head, merge_msg: None,
         }));
         assert_eq!(app.window_title(), "notes — feature/search");
     }

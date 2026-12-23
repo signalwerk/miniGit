@@ -6,6 +6,7 @@ pub mod history;
 pub mod files;
 pub mod sidebar;
 mod stashes;
+mod submodules;
 pub mod shortcut_editor;
 pub mod welcome;
 

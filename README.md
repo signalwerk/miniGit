@@ -30,6 +30,8 @@ view.
   current branch is ahead of or behind its upstream.
 - **Tags**: lightweight or annotated, on any commit; push one tag or all, delete
   locally and on the remote.
+- **Submodules**: add, initialize, edit, update and remove linked repositories.
+  Open a submodule in its own window to work on its files.
 - **Remotes**: clone, fetch, pull (merge, rebase or fast-forward only), push (with
   tags, or force-with-lease), add, edit and remove remotes. Network operations show
   progress and can be cancelled.
@@ -188,6 +190,28 @@ changes; select one to read its full contents. Ignored files stay hidden. Both
 choices are saved in preferences. The tree toggle is also available for a commit's
 changed files in History.
 
+## Submodules
+
+In the sidebar, choose **Submodules → + Add Submodule…** and paste a GitHub
+HTTPS or SSH URL. Choose a folder relative to the parent repository and an
+optional tracking branch. Git stages the new submodule and `.gitmodules`.
+
+Click a submodule in the sidebar or double-click it in **Changes** to open it in
+a separate window. After cloning a parent, click an uninitialized submodule to
+check out the recorded commit and open it. Git often checks out submodules with
+a detached HEAD. Switch to a branch or create one before starting work.
+
+1. Edit, stage, commit and push in the submodule window.
+2. Return to the parent window. Select the submodule in **Changes** to compare
+   the recorded and checked-out commits.
+3. Choose **Stage New Commit**, then commit and push the parent. The parent
+   records a specific commit. Local file edits stay inside the submodule.
+
+Right-click a submodule to edit its URL, tracking branch or folder, check out
+the commit in the parent index, or update from the remote branch. Review
+`.gitmodules` after edits. **Remove Submodule…** asks for confirmation and
+stages removal from the parent. It leaves the remote repository intact.
+
 ## Stashes
 
 Choose **Stashes → Stash Changes…** or right-click **Changes** in the sidebar.
@@ -307,8 +331,7 @@ To change a repository address, right-click its entry under **Remotes** and choo
 
 ## Scope
 
-MiniGit is for everyday Git work, not every Git feature. Interactive rebase,
-submodules and blame are not included for now.
+MiniGit is for everyday Git work, not every Git feature. Interactive rebase and blame are not included for now.
 
 ## Contributing
 

@@ -56,6 +56,7 @@ pub struct Snapshot {
     pub remotes: Vec<Remote>,
     pub state: RepoState,
     pub log: Vec<Commit>,
+    pub submodules: Vec<super::submodule::Submodule>,
     pub stashes: Vec<super::stash::Stash>,
     pub history_scope: HistoryScope,
     /// Prepared merge message (`.git/MERGE_MSG`), if any.
@@ -136,13 +137,14 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
     );
     let raw = git
         .cmd(root)
-        .args(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])
+        .args(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=none"])
         .quiet()
         .run()?;
     let (head, files) = parse::status(&raw);
     let changed: HashSet<&str> = files.iter().flat_map(|f| std::iter::once(f.path.as_str()).chain(f.orig.as_deref())).collect();
-    let tracked = git.cmd(root).args(["ls-files", "--cached", "-z"]).quiet().run()?;
-    let unchanged = tracked.split(|b| *b == 0).filter(|p| !p.is_empty())
+    let tracked = git.cmd(root).args(["ls-files", "--stage", "-z"]).quiet().run()?;
+    let submodules = super::submodule::list(git, root, &tracked, Some(&files));
+    let unchanged = tracked.split(|b| *b == 0).filter_map(|r| r.iter().position(|b| *b == b'\t').map(|tab| &r[tab + 1..]))
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .filter(|p| !changed.contains(p.as_str())).collect::<BTreeSet<_>>().into_iter().collect();
     let branches = parse::branches(
@@ -218,6 +220,7 @@ pub fn snapshot_history(git: &Git, root: &Path, scope: &HistoryScope, limit: usi
         remotes,
         state,
         log,
+        submodules,
         stashes: super::stash::list(git, root)?,
         history_scope: scope.clone(),
         merge_msg,

@@ -17,6 +17,7 @@ use crate::tools::Tool;
 use crate::update::State as UpdateState;
 
 pub enum Dialog {
+    Submodule { old: Option<crate::git::submodule::Submodule>, path: String, url: String, branch: String, focus: bool, reveal: bool },
     NewStash { draft: crate::git::stash::Draft, focus: bool },
     ApplyStash { stash: crate::git::stash::Stash, remove: bool, restore_index: bool },
     Clone { url: String, parent: String, name: String, name_edited: bool, focus: bool },
@@ -287,6 +288,42 @@ pub fn ui(ctx: &egui::Context, dialog: &mut Dialog, snap: Option<&Snapshot>, git
                     if secondary_button(ui, "Cancel").clicked() {
                         result = DialogResult::Close;
                     }
+                });
+            }
+            Dialog::Submodule { old, path, url, branch, focus, reveal } => {
+                let editing = old.is_some();
+                dialog_title(ui, if editing { "Edit Submodule" } else { "Add Submodule" });
+                field_label(ui, "Repository URL");
+                let previous = repo_name_from_url(url);
+                let sensitive = crate::git::redact(url) != *url;
+                let field = ui.add(egui::TextEdit::singleline(url).hint_text("https://github.com/owner/repo.git")
+                    .password(sensitive && !*reveal).desired_width(f32::INFINITY));
+                if std::mem::take(focus) { field.request_focus(); }
+                if sensitive { ui.checkbox(reveal, "Show URL"); }
+                if !editing && field.changed() && (path.is_empty() || *path == previous) {
+                    *path = repo_name_from_url(url);
+                }
+                ui.add_space(8.0);
+                field_label(ui, "Folder in this repository");
+                ui.add(egui::TextEdit::singleline(path).hint_text("vendor/library").desired_width(f32::INFINITY));
+                ui.add_space(8.0);
+                field_label(ui, "Tracking branch (optional)");
+                ui.add(egui::TextEdit::singleline(branch).hint_text("Remote default").desired_width(f32::INFINITY));
+                let error = crate::git::submodule::path_problem(path)
+                    .or_else(|| if branch.is_empty() || (editing && branch == ".") { None } else { ref_name_problem(branch) });
+                problem(ui, error, !path.is_empty());
+                hint(ui, if old.as_ref().is_some_and(|m| m.path != *path) { "Git will move the folder and stage the rename. Choose a destination inside an existing folder." }
+                    else if editing { "Updates .gitmodules. Use Update from Remote to change the checkout." }
+                    else { "Git clones the repository and stages .gitmodules and the submodule commit." });
+                let changed = old.as_ref().is_none_or(|m| m.path != *path || m.url != url.trim() || m.branch != *branch);
+                let ok = changed && !url.trim().is_empty() && error.is_none();
+                dialog_footer(ui, |ui| {
+                    if primary_button(ui, if editing { "Save" } else { "Add Submodule" }, ok).clicked() || (ok && enter(ui)) {
+                        result = DialogResult::Submit(Intent::Run(Op::SaveSubmodule {
+                            old: old.clone(), path: path.clone(), url: url.trim().into(), branch: branch.clone(),
+                        }));
+                    }
+                    if secondary_button(ui, "Cancel").clicked() { result = DialogResult::Close; }
                 });
             }
             Dialog::NewStash { draft, focus } => {

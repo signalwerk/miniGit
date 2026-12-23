@@ -19,6 +19,7 @@ use crate::text::TextDoc;
 pub enum After {
     Refresh,
     StashApplied,
+    OpenSubmodule { parent: PathBuf, path: String },
     /// Clear the commit message box, then refresh.
     Committed,
     /// Open this repository (after clone / init).

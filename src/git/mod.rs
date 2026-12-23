@@ -11,6 +11,7 @@ pub mod lines;
 pub mod parse;
 pub mod repo;
 pub mod stash;
+pub mod submodule;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};

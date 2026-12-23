@@ -107,6 +107,7 @@ fn repository_menu(ui: &mut Ui, snap: &Snapshot, intents: &mut Vec<Intent>) {
     if ui.add_enabled(!snap.head.unborn(), egui::Button::new("New Tag…")).clicked() {
         intents.push(Intent::NewTag { target: None });
     }
+    if ui.button("Add Submodule…").clicked() { intents.push(Intent::EditSubmodule(None)); }
     super::stashes::create_button(ui, snap, intents);
     if ui.button("Add Remote…").clicked() {
         intents.push(Intent::AddRemote);
@@ -150,7 +151,7 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
         ui.separator();
         super::stashes::create_button(ui, snap, intents);
         let resolved = snap.conflicts().next().is_none();
-        if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::unstaged), egui::Button::new("Stage All")).clicked() {
+        if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::stageable), egui::Button::new("Stage All")).clicked() {
             intents.push(Intent::StageAll);
         }
         if ui.add_enabled(resolved && snap.files.iter().any(FileStatus::staged), egui::Button::new("Unstage All")).clicked() {
@@ -370,6 +371,36 @@ pub fn ui(ui: &mut Ui, snap: &Snapshot, view: View, root: &Path, history_ref: Op
         });
         ui.add_space(8.0);
 
+        let header = section(ui, "Submodules", snap.submodules.len(), |ui| {
+            for module in &snap.submodules {
+                let status = super::submodules::status(snap, module);
+                let key = format!("submodule/{}/{}", root.display(), module.path);
+                let response = row(ui, &key, false, |ui| {
+                    let color = if status == "Clean" { pal.text_dim } else { pal.accent };
+                    ui.label(RichText::new("●").size(9.0).color(color));
+                    if status != "Clean" {
+                        let badge = if module.checkout.is_none() { "Init" } else { status.split(" · ").next().unwrap_or("") };
+                        ui.label(RichText::new(badge).size(11.0).color(color));
+                    }
+                    ui.add(egui::Label::new(&module.path).truncate().selectable(false));
+                }).on_hover_text(format!("{}\n{}\n{}", module.path, crate::git::redact(&module.url), status));
+                if response.clicked() {
+                    intents.push(Intent::OpenSubmodule(module.path.clone()));
+                }
+                response.context_menu(|ui| {
+                    super::submodules::open(ui, module, intents);
+                    super::submodules::manage(ui, module, intents);
+                    ui.separator();
+                    if ui.button("Copy Path").clicked() { intents.push(Intent::Copy(module.path.clone())); }
+                    if ui.button("Copy URL").clicked() { intents.push(Intent::Copy(module.url.clone())); }
+                });
+            }
+            if ui.small_button("+ Add Submodule…").clicked() { intents.push(Intent::EditSubmodule(None)); }
+        });
+        header_menu(&header, |ui| {
+            if ui.button("Add Submodule…").clicked() { intents.push(Intent::EditSubmodule(None)); }
+        });
+        ui.add_space(6.0);
         let header = section(ui, "Remotes", snap.remotes.len(), |ui| {
             for remote in &snap.remotes {
                 let r = row(ui, &remote.name, false, |ui| {
@@ -534,7 +565,7 @@ mod tests {
             branches: vec![branch("main", true), branch("feature", false), branch("origin/feature", false)],
             tags: vec![crate::git::parse::Tag { name: "v1".into(), oid: "abc".into(), subject: String::new(), annotated: false }],
             remotes: Vec::new(), state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            submodules: vec![], stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (name, reference, occurrence) in [("feature", "refs/heads/feature", 0), ("feature", "refs/remotes/origin/feature", 1), ("v1", "refs/tags/v1", 0)] {
             let ctx = egui::Context::default();
@@ -569,9 +600,12 @@ mod tests {
             branches: vec![branch("main", true), branch("feature/api/login", false), branch("feature/web/login", false)],
             tags: Vec::new(), remotes: vec![crate::git::parse::Remote { name: "upstream".into(), url: "../old repo".into() }],
             state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            submodules: vec![crate::git::submodule::Submodule {
+                path: "vendor/lib".into(), index: "abc".into(), checkout: Some("abc".into()), ..Default::default()
+            }], stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (target, item) in [
+            ("Submodules", "Add Submodule…"), ("vendor/lib", "Edit Submodule…"),
             ("login", "Show History"), ("web", "Collapse"), ("Branches", "New Branch…"),
             ("Changes", "Show Changes"), ("Stashes", "Show Stashes"), ("upstream", "Edit Remote URL…"), ("", "Add Remote…"),
         ] {
@@ -610,6 +644,8 @@ mod tests {
             draw(vec![egui::Event::PointerMoved(choice), button(choice, true)]);
             let (_, intents) = draw(vec![button(choice, false)]);
             match target {
+                "Submodules" => assert!(matches!(intents.as_slice(), [Intent::EditSubmodule(None)])),
+                "vendor/lib" => assert!(matches!(intents.as_slice(), [Intent::EditSubmodule(Some(m))] if m.path == target)),
                 "login" => assert!(matches!(intents.as_slice(), [Intent::ShowHistoryRef(Some(name))] if name == "refs/heads/feature/web/login")),
                 "web" => assert_eq!(draw(vec![]).0.iter().filter(|(text, _)| text == "login").count(), 1),
                 "Branches" => assert!(matches!(intents.as_slice(), [Intent::NewBranch { start: None }])),
@@ -629,7 +665,7 @@ mod tests {
                 branch("origin/feature/api/login", false)],
             tags: vec![crate::git::parse::Tag { name: "release/2026/v1".into(), oid: "abc".into(), subject: String::new(), annotated: false }],
             remotes: Vec::new(), state: crate::git::repo::RepoState::Normal, log: Vec::new(),
-            stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
+            submodules: vec![], stashes: vec![], history_scope: crate::git::repo::HistoryScope::Head, merge_msg: None,
         };
         for (leaf, occurrence, reference) in [
             ("login", 0, "refs/heads/feature/api/login"),
